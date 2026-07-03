@@ -257,12 +257,34 @@ class LanceDBRetrievalService:
             )
 
         effective_results.sort(key=lambda item: item["score"], reverse=True)
+
+        # Query the retrieval_index_queue for pending work.  If items are queued
+        # the index may not reflect the current run state, so surfaces that as
+        # "stale" in collection_readiness and exposes a top-level queued_count so
+        # callers know to treat results as potentially incomplete.
+        pending_queue_count = 0
+        try:
+            with open_state_store(self.database_path, db_uri=self.db_uri) as _store:
+                pending_queue_count = len(_store.retrieval_queue.list_pending())
+        except Exception:
+            pass  # Best-effort — never fail search because queue check fails.
+
+        if pending_queue_count > 0:
+            for _col in list(collection_readiness.keys()):
+                if collection_readiness[_col].get("state") == "ready":
+                    collection_readiness[_col] = {
+                        **collection_readiness[_col],
+                        "state": "stale",
+                        "queued_count": pending_queue_count,
+                    }
+
         return {
             "enabled": True,
             "query": query,
             "run_id": run_id,
             "collection": collection,
             "search_strategy": strategy,
+            "queued_count": pending_queue_count,
             "collection_readiness": collection_readiness,
             "results": effective_results[:requested_limit],
         }

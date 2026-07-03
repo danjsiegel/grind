@@ -298,3 +298,65 @@ def test_quack_live_server_shared_state_e2e(tmp_path: Path) -> None:
             conn2.close()
     finally:
         conn1.close()
+
+
+def test_run_full_workflow_on_quack(tmp_path: Path, monkeypatch, capsys) -> None:
+    """Spec §7.1 acceptance: grind run creates orchestrated state visible from a second Quack client.
+
+    Unlike the raw-SQL e2e test, this exercises the full grind orchestration path:
+    - MinimalOrchestrator connects over Quack
+    - grind run invokes the planner and lands the run in awaiting_operator
+    - A second independent QuackConnection can SELECT the run and its state
+    """
+    from grind.state.quack import ensure_local_quack_server, quack_connect
+
+    uri = "quack:localhost:19602"
+
+    # Only mock model invocation; all Quack infrastructure is real.
+    monkeypatch.setattr(
+        "grind.engine.orchestrator.invoke_text_prompt",
+        lambda profile, *, prompt, cwd, timeout_seconds=300: ModelInvocationResult(
+            command=["fake-planner"],
+            stdout='{"plan":"quack e2e plan — ship it"}',
+            stderr="",
+            returncode=0,
+        ),
+    )
+    monkeypatch.setenv("GRIND_DB_URI", uri)
+
+    # grind init initializes workspace config; Quack server starts on first run.
+    assert main(["init", "--cwd", str(tmp_path)]) == 0
+    capsys.readouterr()
+
+    # Full grind run against the real Quack-backed state store.
+    exit_code = main(["run", "quack e2e workflow smoke", "--cwd", str(tmp_path), "--json"])
+    payload = json.loads(capsys.readouterr().out)
+
+    assert exit_code == 0, f"grind run failed: {payload}"
+    assert payload.get("hold_type") == "plan_review", f"unexpected hold: {payload}"
+    run_id = payload["run_id"]
+
+    # Spec §7.1: a second independent Quack client can see the run.
+    db_path = tmp_path / ".grind" / "state" / "grind.duckdb"
+    token = ensure_local_quack_server(db_path, uri)  # reuses the already-running server
+    conn2 = quack_connect(uri, token)
+    try:
+        rows = conn2.execute(
+            "SELECT run_id, state FROM runs WHERE run_id = ?", [run_id]
+        ).fetchall()
+        assert len(rows) == 1, f"run {run_id!r} not visible from second Quack client; rows={rows}"
+        assert rows[0][0] == run_id
+        assert rows[0][1] == "awaiting_operator"
+
+        # Workers table must also have the orchestrator's worker registered.
+        worker_rows = conn2.execute("SELECT worker_id FROM workers").fetchall()
+        assert len(worker_rows) >= 1, "no workers registered in shared ledger"
+
+        # Transitions created by the orchestrator must be visible.
+        transition_rows = conn2.execute(
+            "SELECT from_state, to_state FROM transitions WHERE run_id = ? ORDER BY created_at",
+            [run_id],
+        ).fetchall()
+        assert len(transition_rows) >= 2, f"expected at least CREATED→PLANNING and PLANNING→AWAITING; got {transition_rows}"
+    finally:
+        conn2.close()

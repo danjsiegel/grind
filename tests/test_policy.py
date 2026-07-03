@@ -151,7 +151,7 @@ safe_paths:
         MinimalOrchestrator,
         "_run_do_stage",
         lambda self, *, store, run, task, iteration: DoStageResponsePayload(
-            touched_files=["README.md"],
+            touched_files=["src/grind/cli.py"],
             touched_symbols=[],
             validation_hints=[],
             claims_made=[],

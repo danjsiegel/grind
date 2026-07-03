@@ -973,6 +973,68 @@ def test_retrieval_search_uses_hybrid_local_fallback_without_model(tmp_path: Pat
     assert "rollout review notes" in search_payload["results"][0]["chunk_text"].lower()
 
 
+def test_retrieval_search_exposes_queued_count_when_index_has_pending_work(tmp_path: Path, monkeypatch, capsys) -> None:
+    """Spec §7.3: search must expose queued_count > 0 when retrieval_index_queue has pending items."""
+    from grind.config import load_engine_config
+    from grind.models import RetrievalQueueRecord
+    from grind.retrieval import LanceDBRetrievalService
+    from grind.state import bootstrap_state_store, open_state_store
+    import secrets as _secrets
+
+    main(["init", "--cwd", str(tmp_path)])
+    capsys.readouterr()
+
+    config = load_engine_config(tmp_path / ".grind" / "engine.yaml")
+    db_path = config.state_path(tmp_path)
+    bootstrap_state_store(db_path)
+
+    # Seed an artifact and a pending retrieval queue entry.
+    with open_state_store(db_path) as store:
+        store.connection.execute(
+            """
+            INSERT INTO runs (run_id, repo_path, policy_pack_path, policy_schema_ver,
+                              created_at, updated_at, state, requested_objective, operator_status,
+                              iteration_count, max_iterations, total_cost_usd)
+            VALUES ('run_stale_test', '/r', '/p', '1',
+                    '2026-01-01', '2026-01-01', 'completed', 'stale test', 'none', 1, 3, 0)
+            """
+        )
+        store.connection.execute(
+            """
+            INSERT INTO artifacts (artifact_id, run_id, artifact_type, path, checksum, created_at)
+            VALUES ('art_stale_01', 'run_stale_test', 'planning_response', 'run_stale_test/art.md', 'abc', '2026-01-01')
+            """
+        )
+        store.retrieval_queue.create(
+            RetrievalQueueRecord(
+                queue_id=f"q_{_secrets.token_hex(4)}",
+                run_id="run_stale_test",
+                artifact_id="art_stale_01",
+                collection="run_summaries",
+                queue_status="pending",
+            )
+        )
+
+    monkeypatch.setattr(
+        "grind.retrieval.embeddings.ProviderEmbeddingAdapter.embed_texts",
+        lambda self, texts: EmbeddingBatchResult(
+            vectors=[[0.0] * self.config.embedding_dimensions for _ in texts],
+            backend="hash-fallback",
+            model=self.config.embedding_model,
+        ),
+    )
+
+    retrieval_service = LanceDBRetrievalService(cwd=tmp_path, config=config)
+    result = retrieval_service.search(query="stale index test")
+
+    assert result["queued_count"] == 1, f"expected queued_count=1, got {result['queued_count']}"
+    # Any ready collections should be marked stale when there is pending queue work.
+    for col, readiness in result["collection_readiness"].items():
+        assert readiness["state"] != "ready", (
+            f"collection {col!r} reported 'ready' despite pending queue items"
+        )
+
+
 def test_debrief_writes_session_markdown_and_returns_metadata(tmp_path: Path, monkeypatch, capsys) -> None:
     main(["init", "--cwd", str(tmp_path)])
     capsys.readouterr()
@@ -2243,3 +2305,234 @@ def test_resume_holds_when_budget_limit_reached(tmp_path: Path, monkeypatch, cap
     assert run is not None
     assert run.total_cost_usd >= Decimal("1.00")
     assert "acting" not in [stage.stage_name for stage in stages]
+
+
+def test_hold_brief_includes_direction_and_recommend_lines(tmp_path: Path, monkeypatch, capsys) -> None:
+    """Gate brief must emit Direction and Recommend before the evidence block."""
+    monkeypatch.setattr(
+        "grind.engine.orchestrator.invoke_text_prompt",
+        lambda profile, *, prompt, cwd, timeout_seconds=300: ModelInvocationResult(
+            command=["fake-planner"],
+            stdout='{"plan":"ship it"}',
+            stderr="",
+            returncode=0,
+        ),
+    )
+
+    exit_code = main(["run", "ship it", "--cwd", str(tmp_path)])
+    captured = capsys.readouterr()
+
+    assert exit_code == 0
+    assert "Gate: PLAN REVIEW" in captured.out
+    assert "Direction:" in captured.out
+    assert "Recommend:" in captured.out
+    # Decision section replaces old "Next steps:" label.
+    assert "Decision:" in captured.out
+    # The approve/reject/resume commands are still present.
+    assert "approve:" in captured.out
+    assert "reject:" in captured.out
+    assert "resume:" in captured.out
+
+
+def test_resume_holds_when_max_check_act_cycles_reached(tmp_path: Path, monkeypatch, capsys) -> None:
+    """max_check_act_cycles in engine config halts the loop before the second act stage."""
+    main(["init", "--cwd", str(tmp_path)])
+    # Patch config to set max_check_act_cycles = 1.
+    config_path = tmp_path / ".grind" / "engine.yaml"
+    import yaml as _yaml
+    cfg = _yaml.safe_load(config_path.read_text()) or {}
+    cfg.setdefault("execution", {})["max_check_act_cycles"] = 1
+    config_path.write_text(_yaml.dump(cfg), encoding="utf-8")
+    capsys.readouterr()
+
+    def model_response(prompt: str) -> ModelInvocationResult:
+        if prompt.startswith("You are planning a grind task"):
+            return ModelInvocationResult(command=["fake-planner"], stdout='{"plan":"ship it"}', stderr="", returncode=0)
+        if prompt.startswith("You are the do stage implementer"):
+            return ModelInvocationResult(
+                command=["fake-implementer", "do"],
+                stdout=(
+                    '{"touched_files":["tests/test_cli.py"],"touched_symbols":["test"],'
+                    '"validation_hints":[],"claims_made":[],"open_uncertainties":[],"artifact_refs":[]}'
+                ),
+                stderr="",
+                returncode=0,
+            )
+        if prompt.startswith("You are the act stage implementer"):
+            finding_id = prompt.split("finding_id: ", 1)[1].split("\n", 1)[0]
+            return ModelInvocationResult(
+                command=["fake-implementer", "act"],
+                stdout=(
+                    '{"triage":[{"finding_id":"' + finding_id + '","action":"fixed","justification":"fixed.",'
+                    '"fix_artifact_id":null,"requested_validation_ids":[]}],'
+                    '"remaining_open_issues":[],"new_uncertainties":[]}'
+                ),
+                stderr="",
+                returncode=0,
+            )
+        if prompt.startswith("You are the checker stage"):
+            return ModelInvocationResult(
+                command=["fake-checker"],
+                stdout=(
+                    '{"summary":"one blocker","findings":[{"title":"Missing coverage",'
+                    '"severity":"high","confidence":"proven","category":"test_coverage",'
+                    '"rationale":"No test.","exact_fix_action":"Add a test.",'
+                    '"file_path":"tests/test_cli.py","primary_symbol":"test_fn","line_range":"1-10"}]}'
+                ),
+                stderr="",
+                returncode=0,
+            )
+        if prompt.startswith("You are the adjudicator stage"):
+            stable_id = prompt.split("stable_id: ", 1)[1].split("\n", 1)[0]
+            return ModelInvocationResult(
+                command=["fake-adjudicator"],
+                stdout=(
+                    '{"summary":"blocker confirmed","dispositions":[{'
+                    f'"stable_id":"{stable_id}","decision":"open","justification":"Blocking."'
+                    '}]}'
+                ),
+                stderr="",
+                returncode=0,
+            )
+        raise AssertionError(f"unexpected prompt: {prompt}")
+
+    monkeypatch.setattr(
+        "grind.engine.orchestrator.invoke_text_prompt",
+        lambda profile, *, prompt, cwd, timeout_seconds=300: model_response(prompt),
+    )
+    monkeypatch.setattr(
+        "grind.engine.orchestrator.run_validation_commands",
+        lambda cwd, commands, *, stop_on_failure, timeout_seconds: [
+            _validation_result(commands, returncode=0, stdout="passed", stderr="")
+        ],
+    )
+
+    run_exit = main(["run", "ship it", "--cwd", str(tmp_path), "--json"])
+    run_payload = json.loads(capsys.readouterr().out)
+    assert run_exit == 0
+
+    resume_exit = main(["resume", run_payload["run_id"], "--cwd", str(tmp_path), "--json"])
+    resume_payload = json.loads(capsys.readouterr().out)
+
+    # First resume: plan approved → do → validate → check (actionable) → act (cycle 1) → validate → check (actionable)
+    # max_check_act_cycles=1 means we stop before second act.
+    assert resume_exit == 0
+    assert resume_payload["final_state"] == "awaiting_operator"
+    assert resume_payload["hold_type"] == "max_check_act_cycles"
+    assert resume_payload["hold_context"]["check_act_cycles"] == 1
+    assert resume_payload["hold_context"]["max_check_act_cycles"] == 1
+
+
+def test_survey_returns_run_analytics(tmp_path: Path, monkeypatch, capsys) -> None:
+    """grind survey queries the ledger and returns a structured analytics report."""
+    monkeypatch.setattr(
+        "grind.engine.orchestrator.invoke_text_prompt",
+        lambda profile, *, prompt, cwd, timeout_seconds=300: ModelInvocationResult(
+            command=["fake-planner"],
+            stdout='{"plan":"ship it"}',
+            stderr="",
+            returncode=0,
+        ),
+    )
+
+    # Create a run so there is data in the ledger.
+    run_exit = main(["run", "ship it", "--cwd", str(tmp_path), "--json"])
+    json.loads(capsys.readouterr().out)
+    assert run_exit == 0
+
+    survey_exit = main(["survey", "--cwd", str(tmp_path), "--json"])
+    survey_payload = json.loads(capsys.readouterr().out)
+
+    assert survey_exit == 0
+    assert survey_payload["total_runs"] >= 1
+    assert isinstance(survey_payload["runs_by_state"], dict)
+    assert "awaiting_operator" in survey_payload["runs_by_state"]
+    assert "terminal_stats" in survey_payload
+    assert isinstance(survey_payload["finding_categories"], list)
+
+
+def test_survey_plain_text_renders_summary(tmp_path: Path, monkeypatch, capsys) -> None:
+    """Plain-text survey output contains the key section headers."""
+    monkeypatch.setattr(
+        "grind.engine.orchestrator.invoke_text_prompt",
+        lambda profile, *, prompt, cwd, timeout_seconds=300: ModelInvocationResult(
+            command=["fake-planner"],
+            stdout='{"plan":"ship it"}',
+            stderr="",
+            returncode=0,
+        ),
+    )
+
+    main(["run", "ship it", "--cwd", str(tmp_path)])
+    capsys.readouterr()
+
+    survey_exit = main(["survey", "--cwd", str(tmp_path)])
+    captured = capsys.readouterr()
+
+    assert survey_exit == 0
+    assert "Grind Survey" in captured.out
+    assert "Run states:" in captured.out
+
+
+def test_survey_fails_gracefully_when_no_database(tmp_path: Path, capsys) -> None:
+    """survey exits 2 with a helpful message when there is no state database."""
+    exit_code = main(["survey", "--cwd", str(tmp_path)])
+    captured = capsys.readouterr()
+
+    assert exit_code == 2
+    assert "grind init" in captured.err
+
+
+def test_export_task_produces_markdown_report(tmp_path: Path, monkeypatch, capsys) -> None:
+    """export-task outputs a structured markdown run report to stdout."""
+    monkeypatch.setattr(
+        "grind.engine.orchestrator.invoke_text_prompt",
+        lambda profile, *, prompt, cwd, timeout_seconds=300: ModelInvocationResult(
+            command=["fake-planner"],
+            stdout='{"plan":"ship it"}',
+            stderr="",
+            returncode=0,
+        ),
+    )
+
+    run_exit = main(["run", "ship it", "--cwd", str(tmp_path), "--json"])
+    run_payload = json.loads(capsys.readouterr().out)
+    assert run_exit == 0
+
+    export_exit = main(["export-task", run_payload["run_id"], "--cwd", str(tmp_path)])
+    captured = capsys.readouterr()
+
+    assert export_exit == 0
+    assert "# Run Report" in captured.out
+    assert run_payload["run_id"] in captured.out
+    assert "## Objective" in captured.out
+    assert "ship it" in captured.out
+    assert "## Timeline" in captured.out
+    assert "## Findings" in captured.out
+
+
+def test_export_task_writes_to_output_file(tmp_path: Path, monkeypatch, capsys) -> None:
+    """export-task --output writes the report to the given path."""
+    monkeypatch.setattr(
+        "grind.engine.orchestrator.invoke_text_prompt",
+        lambda profile, *, prompt, cwd, timeout_seconds=300: ModelInvocationResult(
+            command=["fake-planner"],
+            stdout='{"plan":"ship it"}',
+            stderr="",
+            returncode=0,
+        ),
+    )
+
+    main(["run", "ship it", "--cwd", str(tmp_path)])
+    capsys.readouterr()
+
+    output_file = tmp_path / "run-report.md"
+    export_exit = main(["export-task", "--cwd", str(tmp_path), "--output", str(output_file)])
+    captured = capsys.readouterr()
+
+    assert export_exit == 0
+    assert output_file.exists()
+    content = output_file.read_text()
+    assert "# Run Report" in content
+    assert "## Objective" in content
+    assert f"exported: {output_file}" in captured.out

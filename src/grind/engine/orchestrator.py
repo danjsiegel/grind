@@ -849,6 +849,40 @@ class MinimalOrchestrator:
                             store.tasks.update_status(task.task_id, status=TaskStatus.FAILED.value)
                             raise
 
+                        # Enforce safe_paths: hold if the model touched files outside
+                        # the declared scope before advancing to validation.
+                        _policy_pack = self._policy_pack_for_run(run)
+                        _safe_paths = _policy_pack.safe_paths if _policy_pack is not None else None
+                        _violations = self._safe_path_violations(do_output.touched_files, _safe_paths)
+                        if _violations:
+                            _logger.info(
+                                "scope_expansion  run=%s  violations=%d  files=%s",
+                                run_id, len(_violations), _violations[:5],
+                            )
+                            self._transition(
+                                store=store,
+                                run_id=run_id,
+                                from_state=RunState.DOING,
+                                to_state=RunState.AWAITING_OPERATOR,
+                                reason=(
+                                    f"{HoldType.SCOPE_EXPANSION.value}: do stage reported "
+                                    f"{len(_violations)} file(s) outside declared safe_paths"
+                                ),
+                                operator_status=OperatorStatus.HOLD,
+                                hold_type=HoldType.SCOPE_EXPANSION,
+                                hold_context={
+                                    "violation_count": len(_violations),
+                                    "violated_files": _violations[:20],
+                                    "safe_paths": list(_safe_paths) if _safe_paths else [],
+                                },
+                            )
+                            store.tasks.update_status(task.task_id, status=TaskStatus.IN_PROGRESS.value)
+                            return make_resume_outcome(
+                                validation_stage_id="",
+                                final_state=RunState.AWAITING_OPERATOR,
+                                operator_status=OperatorStatus.HOLD,
+                            )
+
                         self._transition(
                             store=store,
                             run_id=run_id,
@@ -873,6 +907,7 @@ class MinimalOrchestrator:
                             "artifact_refs": [],
                         }
 
+                    check_act_cycles = 0
                     while True:
                         store.runs.set_iteration_count(run_id, iteration_count=iteration)
                         run = self._resolve_run(store, run_id)
@@ -908,6 +943,36 @@ class MinimalOrchestrator:
 
                         actionable_ids = {finding.stable_id for finding in actionable_findings}
                         run = self._resolve_run(store, run_id)
+
+                        # Explicit cycle cap fires first so user-configured limits
+                        # take priority over the implicit diminishing-returns heuristic.
+                        _max_cycles = self.config.execution.max_check_act_cycles
+                        if _max_cycles is not None and check_act_cycles >= _max_cycles:
+                            self._transition(
+                                store=store,
+                                run_id=run_id,
+                                from_state=RunState.CHECK_FAILED,
+                                to_state=RunState.AWAITING_OPERATOR,
+                                reason=(
+                                    f"{HoldType.MAX_CHECK_ACT_CYCLES.value}: {check_act_cycles} check\u2192act "
+                                    f"cycle(s) completed; operator review required"
+                                ),
+                                operator_status=OperatorStatus.HOLD,
+                                hold_type=HoldType.MAX_CHECK_ACT_CYCLES,
+                                hold_context={
+                                    "check_act_cycles": check_act_cycles,
+                                    "max_check_act_cycles": _max_cycles,
+                                    "iteration": iteration,
+                                    "stable_ids": sorted(actionable_ids),
+                                },
+                            )
+                            store.tasks.update_status(task.task_id, status=TaskStatus.IN_PROGRESS.value)
+                            return make_resume_outcome(
+                                validation_stage_id=validation_stage_id,
+                                final_state=RunState.AWAITING_OPERATOR,
+                                operator_status=OperatorStatus.HOLD,
+                            )
+
                         if self._should_hold_for_diminishing_returns(previous_actionable_ids, actionable_ids):
                             self._transition(
                                 store=store,
@@ -1023,6 +1088,7 @@ class MinimalOrchestrator:
                         )
                         previous_actionable_ids = actionable_ids
                         observed_delta = self._observed_delta_from_act_output(act_output, prev_delta=observed_delta)
+                        check_act_cycles += 1
                         iteration += 1
             except LeaseConflictError as error:
                 store.runs.set_operator_status(run_id, operator_status=OperatorStatus.HOLD.value)
@@ -2464,10 +2530,13 @@ class MinimalOrchestrator:
         if self.config.checker.fresh_context:
             _logger.info("checker  fresh_context=True  stripping observed_delta  run=%s", run.run_id)
             checker_surface = checker_surface.model_copy(update={"observed_delta": {}})
+        if self.config.checker.adversarial_probe:
+            _logger.info("checker  adversarial_probe=True  adding adversarial section to prompt  run=%s", run.run_id)
         prompt = self._checker_prompt(
             objective=task.raw_input,
             difference_surface=checker_surface,
             semantic_audit=semantic_audit.report,
+            adversarial_probe=self.config.checker.adversarial_probe,
         )
         prompt_artifact = self.artifact_store.write_text(
             run_id=run.run_id,
@@ -3263,10 +3332,24 @@ class MinimalOrchestrator:
         objective: str,
         difference_surface: DifferenceSurface,
         semantic_audit: SemanticAuditResponsePayload,
+        adversarial_probe: bool = False,
     ) -> str:
         categories = ", ".join(category.value for category in FindingCategory)
         severities = ", ".join(severity.value for severity in FindingSeverity)
         confidences = ", ".join(confidence.value for confidence in FindingConfidence)
+        adversarial_section = (
+            "\nAdversarial probe (required):\n"
+            "In addition to the standard review, perform a structured adversarial assessment:\n"
+            "1. Identify the implementation's single most important claim from claims_made.\n"
+            "2. Propose the minimal adversarial edit — the smallest change that would invalidate that claim.\n"
+            "3. Assess whether the current validation commands (from the difference surface validation_results) "
+            "would catch that breakage.\n"
+            "4. If the validation suite would NOT catch it, file a finding with category='test_coverage', "
+            "severity='high', confidence='likely', title starting with 'Adversarial probe: ', "
+            "citing the specific file and line range of the gap.\n"
+            "5. If it WOULD catch it, do not file an adversarial finding — record "
+            "'Refuted nothing material' in your summary.\n"
+        ) if adversarial_probe else ""
         return (
             "You are the checker stage for a grind run. Review the engine-authored difference surface and return JSON only.\n\n"
             f"Objective: {objective.strip()}\n\n"
@@ -3280,6 +3363,7 @@ class MinimalOrchestrator:
             f"Allowed confidence values: {confidences}.\n"
             f"Allowed category values: {categories}.\n"
             "Use an empty findings array when there are no candidate findings."
+            + adversarial_section
         )
 
     def _adjudicator_prompt(
@@ -3421,6 +3505,39 @@ class MinimalOrchestrator:
         current_actionable_ids: set[str],
     ) -> bool:
         return bool(previous_actionable_ids) and current_actionable_ids == previous_actionable_ids
+
+    @staticmethod
+    def _safe_path_violations(
+        touched_files: list[str],
+        safe_paths: list[str] | None,
+    ) -> list[str]:
+        """Return files that fall outside all declared safe_path prefixes.
+
+        A file is safe when it exactly matches a safe_path entry (exact file
+        name) or starts with a safe_path entry treated as a directory prefix
+        (with or without a trailing slash).  Safe_paths that are the empty
+        string are skipped.
+        """
+        if not safe_paths or not touched_files:
+            return []
+        violations: list[str] = []
+        for f in touched_files:
+            is_safe = False
+            for sp in safe_paths:
+                if not sp:
+                    continue
+                # Exact match (e.g. "pyproject.toml")
+                if f == sp:
+                    is_safe = True
+                    break
+                # Directory prefix: normalise to end with "/"
+                prefix = sp if sp.endswith("/") else sp + "/"
+                if f.startswith(prefix):
+                    is_safe = True
+                    break
+            if not is_safe:
+                violations.append(f)
+        return violations
 
     def _actionable_stable_ids_for_iteration(
         self,

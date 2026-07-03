@@ -311,27 +311,76 @@ def _synthesize_legacy_plan_review(*, plan_path: Path, planner_response_path: Pa
 
 _HOLD_TYPE_LABELS: dict[str, str] = {
     "plan_review": "PLAN REVIEW",
+    "scope_expansion": "SCOPE VIOLATION",
     "validation_blocked": "VALIDATION BLOCKED",
     "risky_command": "RISKY COMMAND BLOCKED",
     "max_iterations": "MAX ITERATIONS REACHED",
     "budget_exceeded": "BUDGET EXCEEDED",
     "diminishing_returns": "DIMINISHING RETURNS",
+    "max_check_act_cycles": "CHECK→ACT CYCLE LIMIT",
     "critical_disagreement": "CRITICAL DISAGREEMENT",
     "lease_conflict": "LEASE CONFLICT",
     "manual": "MANUAL HOLD",
 }
 
-_HOLD_TYPE_DESCRIPTIONS: dict[str, str] = {
-    "plan_review": "The planner submitted a proposal. Review the plan and approve or reject before implementation proceeds.",
-    "validation_blocked": "A validation command failed. Inspect the output, fix the issue, or adjust the validation command.",
-    "risky_command": "A command classified as risky was blocked. Review and either allow it via policy or choose an alternative.",
-    "max_iterations": "The run hit the configured iteration limit without passing all checks. Approve to extend or abort.",
-    "budget_exceeded": "Total estimated cost exceeded the configured budget limit. Approve to continue or abort.",
-    "diminishing_returns": "Repeated iterations produced the same actionable findings. Manual review is needed.",
-    "critical_disagreement": "Adjudicators could not reach consensus on a critical finding. Manual decision required.",
-    "lease_conflict": "Another worker holds the active lease for this run. Check for concurrent processes.",
-    "manual": "Run was held by operator request.",
-}
+
+def _hold_direction(hold_type: str | None, context: dict[str, object]) -> str:
+    """One-line summary of what situation led to this gate."""
+    if hold_type == "plan_review":
+        return "Planner submitted a proposal — awaiting review before implementation"
+    if hold_type == "scope_expansion":
+        violated = context.get("violated_files", [])
+        n = len(violated) if isinstance(violated, list) else 1
+        return f"Do stage touched {n} file(s) outside declared safe_paths"
+    if hold_type == "validation_blocked":
+        failed = context.get("failed_commands", [])
+        n = len(failed) if isinstance(failed, list) else 1
+        return f"Validation failed ({n} command{'s' if n != 1 else ''})"
+    if hold_type == "risky_command":
+        cmd = context.get("command", "unknown")
+        return f"Risky command blocked: {cmd}"
+    if hold_type == "max_iterations":
+        return f"Iteration limit reached ({context.get('iteration')} / {context.get('max_iterations')})"
+    if hold_type == "budget_exceeded":
+        return f"Cost ${context.get('total_cost_usd')} exceeded limit ${context.get('budget_limit_usd')}"
+    if hold_type == "diminishing_returns":
+        n = len(context.get("stable_ids", []))
+        return (
+            f"Iteration {context.get('iteration')}: {n} finding{'s' if n != 1 else ''} "
+            "repeated unchanged from prior cycle"
+        )
+    if hold_type == "max_check_act_cycles":
+        cycles = context.get("check_act_cycles", "?")
+        cap = context.get("max_check_act_cycles", "?")
+        return f"Check→act cycle limit reached ({cycles} / {cap})"
+    if hold_type == "critical_disagreement":
+        return "Adjudicators split on a critical finding — unanimous verdict required"
+    if hold_type == "lease_conflict":
+        return f"Run locked by worker {context.get('worker_id', 'unknown')}"
+    return "Run held — manual review required"
+
+
+def _hold_recommendation(hold_type: str | None) -> str:
+    """Short approve/reject/wait with one reason; always fits on one line."""
+    if hold_type == "plan_review":
+        return "review plan — approve if scoped and concrete, reject to replan"
+    if hold_type == "scope_expansion":
+        return "reject — review violated files and tighten safe_paths or abort"
+    if hold_type == "validation_blocked":
+        return "reject — fix failing validation commands before proceeding"
+    if hold_type == "risky_command":
+        return "reject — allow via policy or choose a safer approach"
+    if hold_type in ("max_iterations", "max_check_act_cycles"):
+        return "extend or abort — run cannot progress without operator decision"
+    if hold_type == "budget_exceeded":
+        return "extend or abort — raise cost limit or terminate the run"
+    if hold_type == "diminishing_returns":
+        return "reject — same findings persist; diagnose root cause before retrying"
+    if hold_type == "critical_disagreement":
+        return "review findings — adjudicators disagree; manual verdict required"
+    if hold_type == "lease_conflict":
+        return "wait — check for concurrent grind processes on this run"
+    return "review — inspect hold details before deciding"
 
 
 def _print_hold_brief(
@@ -346,22 +395,21 @@ def _print_hold_brief(
     cwd: Path | None,
     config_path: Path | None,
 ) -> None:
-    """Print a structured Gate Brief summarising the hold and listing next steps."""
-    bar = "━" * 56
+    """Print a structured Gate Brief with a recommendation-first spine."""
+    bar = "━" * 60
     label = _HOLD_TYPE_LABELS.get(hold_type or "", (hold_type or "HELD").upper())
-    description = _HOLD_TYPE_DESCRIPTIONS.get(hold_type or "", hold_reason or "")
+    context = hold_context if isinstance(hold_context, dict) else {}
+    direction = _hold_direction(hold_type, context)
+    recommend = _hold_recommendation(hold_type)
 
+    # Fixed three-line spine — readable without scrolling the evidence.
     print(bar)
     print(f"Gate: {label}")
     print(f"Run:  {run_id}")
-    print()
-    print(description)
-    if hold_reason and hold_reason != description:
-        # Show the engine's exact reason if it adds context beyond the description.
-        print(f"Detail: {hold_reason}")
+    print(f"Direction:  {direction}")
+    print(f"Recommend:  {recommend}")
 
-    context = hold_context if isinstance(hold_context, dict) else {}
-
+    # Evidence block — hold-type-specific detail.
     if hold_type == "plan_review":
         review_paths = _plan_review_paths(
             database_path=database_path,
@@ -373,26 +421,51 @@ def _print_hold_brief(
             print()
             print(f"Plan brief:  {review_paths['plan']}")
         print()
-        print("Next steps:")
+        print("Decision:")
         print(f"  approve:  {_approve_command(run_id=run_id, cwd=cwd, config_path=config_path)}")
         print(f"  reject:   {_reject_command(run_id=run_id, cwd=cwd, config_path=config_path)} --reason 'needs changes'")
         print(f"  resume:   {_resume_command(run_id=run_id, cwd=cwd, config_path=config_path)}")
 
-    elif hold_type in ("max_iterations", "budget_exceeded", "diminishing_returns"):
+    elif hold_type == "scope_expansion":
+        violated = context.get("violated_files", [])
+        safe = context.get("safe_paths", [])
+        print()
+        if violated:
+            print("Violated files (outside safe_paths):")
+            for f in violated[:10]:
+                print(f"  {f}")
+        if safe:
+            print(f"Declared safe_paths: {', '.join(safe)}")
+        print()
+        print("Decision:")
+        print(f"  inspect:  {_inspect_command(run_id=run_id, cwd=cwd, config_path=config_path)}")
+        print(f"  abort:    grind abort {run_id}")
+        print(f"  resume:   {_resume_command(run_id=run_id, cwd=cwd, config_path=config_path)} (if safe_paths updated)")
+
+    elif hold_type in ("max_iterations", "budget_exceeded", "diminishing_returns", "max_check_act_cycles"):
+        print()
         if hold_type == "max_iterations":
             print(f"  iterations: {context.get('iteration')} / {context.get('max_iterations')}")
         elif hold_type == "budget_exceeded":
             print(f"  cost: ${context.get('total_cost_usd')} / limit ${context.get('budget_limit_usd')}")
+        elif hold_type == "max_check_act_cycles":
+            print(f"  cycles: {context.get('check_act_cycles')} / {context.get('max_check_act_cycles')}")
+        elif hold_type == "diminishing_returns":
+            n = len(context.get("stable_ids", []))
+            print(f"  repeated findings: {n} stable ids unchanged")
         print()
-        print("Next steps:")
+        print("Decision:")
         print(f"  extend:   grind patch-policy {run_id} --max-iterations <N>  (or --budget-limit-usd <X>)")
         print(f"  resume:   {_resume_command(run_id=run_id, cwd=cwd, config_path=config_path)}")
         print(f"  abort:    grind abort {run_id}")
         print(f"  findings: grind findings --run-id {run_id}")
 
     else:
+        if hold_reason:
+            print()
+            print(f"Detail: {hold_reason}")
         print()
-        print("Next steps:")
+        print("Decision:")
         print(f"  details:  {_hold_reason_command(run_id=run_id, cwd=cwd, config_path=config_path)}")
         print(f"  resume:   {_resume_command(run_id=run_id, cwd=cwd, config_path=config_path)}")
         print(f"  abort:    grind abort {run_id}")
@@ -804,8 +877,354 @@ def _verify_self_host(*, cwd: Path, config_path: Path, strict: bool, smoke: bool
     }
 
 
+def _survey_analytics(
+    *,
+    database_path: Path,
+    db_uri: str | None,
+    limit: int = 20,
+) -> dict[str, object]:
+    """Run read-only analytics against the DuckDB ledger and return a survey payload."""
+    with open_state_store(database_path, db_uri=db_uri) as store:
+        conn = store.connection
+
+        # Total run count by state.
+        run_states = conn.execute(
+            "SELECT state, COUNT(*) FROM runs GROUP BY state ORDER BY COUNT(*) DESC"
+        ).fetchall()
+        total_runs = sum(r[1] for r in run_states)
+        runs_by_state: dict[str, int] = {r[0]: r[1] for r in run_states}
+
+        # Terminal run statistics (last `limit` terminal runs).
+        terminal_row = conn.execute(
+            """
+            SELECT
+                AVG(iteration_count)                   AS avg_iter,
+                MAX(iteration_count)                   AS max_iter,
+                AVG(CAST(total_cost_usd AS DOUBLE))    AS avg_cost,
+                SUM(CAST(total_cost_usd AS DOUBLE))    AS total_cost,
+                COUNT(*)                               AS n
+            FROM (
+                SELECT iteration_count, total_cost_usd
+                FROM runs
+                WHERE state IN ('completed', 'failed', 'aborted')
+                ORDER BY created_at DESC
+                LIMIT ?
+            )
+            """,
+            [limit],
+        ).fetchone()
+
+        # Hold type distribution for runs currently awaiting operator.
+        hold_dist = conn.execute(
+            """
+            SELECT current_hold_type, COUNT(*) AS n
+            FROM runs
+            WHERE state = 'awaiting_operator' AND current_hold_type IS NOT NULL
+            GROUP BY current_hold_type
+            ORDER BY n DESC
+            """
+        ).fetchall()
+
+        # Historical hold type distribution: count all runs that have a
+        # current_hold_type set (covers active holds and any not yet cleared).
+        historical_holds = conn.execute(
+            """
+            SELECT current_hold_type, COUNT(*) AS n
+            FROM runs
+            WHERE current_hold_type IS NOT NULL
+            GROUP BY current_hold_type
+            ORDER BY n DESC
+            """
+        ).fetchall()
+
+        # Finding category distribution across all stored findings.
+        finding_dist = conn.execute(
+            """
+            SELECT
+                category,
+                COUNT(*)                                          AS total,
+                SUM(CASE WHEN status = 'open' THEN 1 ELSE 0 END) AS open_count
+            FROM findings
+            GROUP BY category
+            ORDER BY total DESC
+            """
+        ).fetchall()
+
+        # Top high/critical findings that recur across runs.
+        top_findings = conn.execute(
+            """
+            SELECT title, category, COUNT(*) AS occurrences
+            FROM findings
+            WHERE severity IN ('critical', 'high')
+            GROUP BY title, category
+            ORDER BY occurrences DESC
+            LIMIT 10
+            """
+        ).fetchall()
+
+        # Runs currently held (immediate attention queue).
+        current_holds = conn.execute(
+            """
+            SELECT run_id, current_hold_type, iteration_count
+            FROM runs
+            WHERE state = 'awaiting_operator'
+            ORDER BY updated_at DESC
+            LIMIT 10
+            """
+        ).fetchall()
+
+        # State distribution within the last `limit` runs (velocity snapshot).
+        velocity = conn.execute(
+            """
+            SELECT state, COUNT(*) AS n
+            FROM (SELECT state FROM runs ORDER BY created_at DESC LIMIT ?)
+            GROUP BY state
+            """,
+            [limit],
+        ).fetchall()
+
+    avg_iter = terminal_row[0]
+    max_iter = terminal_row[1]
+    avg_cost = terminal_row[2]
+    total_cost = terminal_row[3]
+    sample_n = terminal_row[4]
+
+    return {
+        "total_runs": total_runs,
+        "runs_by_state": runs_by_state,
+        "terminal_stats": {
+            "sample_size": sample_n or 0,
+            "avg_iterations": round(float(avg_iter), 2) if avg_iter is not None else 0.0,
+            "max_iterations": int(max_iter) if max_iter is not None else 0,
+            "avg_cost_usd": round(float(avg_cost), 4) if avg_cost is not None else 0.0,
+            "total_cost_usd": round(float(total_cost), 4) if total_cost is not None else 0.0,
+        },
+        "current_holds": [
+            {"run_id": r[0], "hold_type": r[1], "iteration": r[2]}
+            for r in current_holds
+        ],
+        "holds_distribution": {r[0]: r[1] for r in historical_holds},
+        "awaiting_operator_by_type": {r[0]: r[1] for r in hold_dist},
+        "finding_categories": [
+            {"category": r[0], "total": r[1], "open": r[2]}
+            for r in finding_dist
+        ],
+        "top_recurring_high_findings": [
+            {"title": r[0], "category": r[1], "occurrences": r[2]}
+            for r in top_findings
+        ],
+        "recent_velocity": {r[0]: r[1] for r in velocity},
+    }
+
+
+def _print_survey_report(report: dict[str, object]) -> None:
+    """Render a survey report as a human-readable summary."""
+    bar = "━" * 60
+    print(bar)
+    print(f"Grind Survey  —  {report['total_runs']} total run(s) in ledger")
+    print(bar)
+
+    by_state: dict[str, int] = report.get("runs_by_state", {})  # type: ignore[assignment]
+    completed = by_state.get("completed", 0)
+    failed = by_state.get("failed", 0)
+    aborted = by_state.get("aborted", 0)
+    waiting = by_state.get("awaiting_operator", 0)
+    print(f"\nRun states:")
+    for state, count in sorted(by_state.items(), key=lambda kv: -kv[1]):
+        print(f"  {state:<22} {count}")
+
+    ts: dict[str, object] = report.get("terminal_stats", {})  # type: ignore[assignment]
+    n = ts.get("sample_size", 0)
+    if n:
+        print(f"\nTerminal run stats  (last {n}):")
+        print(f"  avg iterations     {ts.get('avg_iterations')}")
+        print(f"  max iterations     {ts.get('max_iterations')}")
+        print(f"  avg cost / run     ${ts.get('avg_cost_usd')}")
+        print(f"  total cost         ${ts.get('total_cost_usd')}")
+
+    velocity: dict[str, int] = report.get("recent_velocity", {})  # type: ignore[assignment]
+    v_total = sum(velocity.values())
+    if v_total and n:
+        v_completed = velocity.get("completed", 0)
+        rate = round(100 * v_completed / v_total)
+        print(f"\nRecent completion rate  ({v_total} run sample): {rate}%")
+
+    holds_dist: dict[str, int] = report.get("holds_distribution", {})  # type: ignore[assignment]
+    if holds_dist:
+        print("\nHistorical hold distribution:")
+        for hold_type, count in sorted(holds_dist.items(), key=lambda kv: -kv[1]):
+            label = _HOLD_TYPE_LABELS.get(hold_type, hold_type.upper())
+            print(f"  {label:<30} {count}×")
+
+    categories = report.get("finding_categories", [])
+    if categories:
+        print("\nFinding category breakdown:")
+        for row in categories:  # type: ignore[union-attr]
+            print(f"  {row['category']:<28} total={row['total']}  open={row['open']}")
+
+    top = report.get("top_recurring_high_findings", [])
+    if top:
+        print("\nTop recurring high/critical findings:")
+        for row in top:  # type: ignore[union-attr]
+            print(f"  [{row['category']}] {row['title']}  ({row['occurrences']}×)")
+
+    current = report.get("current_holds", [])
+    if current:
+        print(f"\nCurrently held runs ({len(current)}):")
+        for row in current:  # type: ignore[union-attr]
+            label = _HOLD_TYPE_LABELS.get(row["hold_type"] or "", "UNKNOWN")
+            print(f"  {row['run_id']}  [{label}]  iter={row['iteration']}")
+            print(f"    grind hold-reason {row['run_id']}")
+    else:
+        print("\nNo runs currently held.")
+
+    print(bar)
+
+
+def _export_task_report(
+    *,
+    database_path: Path,
+    db_uri: str | None,
+    run_id: str | None,
+) -> str:
+    """Build a portable markdown audit report for a single run."""
+    from collections import defaultdict
+
+    with open_state_store(database_path, db_uri=db_uri) as store:
+        if run_id:
+            run = store.runs.get(run_id)
+            if run is None:
+                raise ValueError(f"run not found: {run_id}")
+        else:
+            recent = store.runs.list_recent(limit=1)
+            if not recent:
+                raise ValueError("no runs in ledger")
+            run = recent[0]
+
+        findings = store.findings.list_by_run(run.run_id)
+        dispositions = store.dispositions.list_by_run(run.run_id)
+        stages = store.stages.list_by_run(run.run_id)
+        transitions = store.transitions.list_by_run(run.run_id)
+        validations = store.validations.list_by_run(run.run_id)
+        model_calls = store.model_calls.list_by_run(run.run_id)
+        operator_actions = store.operator_actions.list_by_run(run.run_id)
+
+    disposition_by_stable: dict[str, str] = {d.stable_id: d.decision.value for d in dispositions}
+    cost_by_role: dict[str, object] = defaultdict(lambda: {"calls": 0, "cost": Decimal("0")})
+    for mc in model_calls:
+        entry = cost_by_role[mc.model_role.value]  # type: ignore[index]
+        entry["calls"] += 1  # type: ignore[operator]
+        entry["cost"] += mc.estimated_cost_usd or Decimal("0")  # type: ignore[operator]
+
+    open_findings = [f for f in findings if f.status.value == "open"]
+    passed_v = sum(1 for v in validations if v.status == "passed")
+    failed_v = len(validations) - passed_v
+
+    # ── header ──────────────────────────────────────────────────────────────
+    lines: list[str] = [
+        f"# Run Report — {run.run_id}",
+        "",
+        f"| Field | Value |",
+        "|---|---|",
+        f"| Outcome | `{run.state.value}` |",
+        f"| Iterations | {run.iteration_count} |",
+        f"| Total cost | ${run.total_cost_usd} |",
+        f"| Repository | {run.repo_path} |",
+        f"| Created | {run.created_at.strftime('%Y-%m-%d %H:%M UTC')} |",
+        f"| Updated | {run.updated_at.strftime('%Y-%m-%d %H:%M UTC')} |",
+        "",
+        "## Objective",
+        "",
+        run.requested_objective.strip(),
+        "",
+    ]
+
+    # ── timeline ─────────────────────────────────────────────────────────────
+    lines += ["## Timeline", ""]
+    for t in transitions:
+        ts = t.created_at.strftime("%H:%M:%S")
+        lines.append(f"- `{ts}` **{t.from_state.value}** → **{t.to_state.value}** — {t.reason}")
+    lines.append("")
+
+    # ── findings ─────────────────────────────────────────────────────────────
+    lines += ["## Findings", ""]
+    if findings:
+        lines += [
+            "| Severity | Category | Status | Disposition | Title |",
+            "|---|---|---|---|---|",
+        ]
+        for f in findings:
+            disp = disposition_by_stable.get(f.stable_id, "—")
+            lines.append(
+                f"| {f.severity.value} | {f.category.value} | {f.status.value} | {disp} | {f.title} |"
+            )
+        lines += [
+            "",
+            f"**{len(findings)} total** · {len(open_findings)} open · "
+            f"{sum(1 for f in findings if f.status.value == 'fixed')} fixed",
+        ]
+    else:
+        lines.append("_No findings recorded._")
+    lines.append("")
+
+    # ── validation ───────────────────────────────────────────────────────────
+    lines += ["## Validation", ""]
+    if validations:
+        lines += [
+            "| Command | Status | Return code |",
+            "|---|---|---|",
+        ]
+        for v in validations:
+            lines.append(f"| `{v.command}` | {v.status} | {v.returncode} |")
+        lines += ["", f"Passed: {passed_v} · Failed: {failed_v}"]
+    else:
+        lines.append("_No validation records._")
+    lines.append("")
+
+    # ── cost ─────────────────────────────────────────────────────────────────
+    lines += ["## Cost breakdown", ""]
+    if cost_by_role:
+        lines += ["| Role | Calls | Estimated cost |", "|---|---|---|"]
+        for role, entry in sorted(cost_by_role.items()):
+            lines.append(f"| {role} | {entry['calls']} | ${entry['cost']:.4f} |")  # type: ignore[index]
+    else:
+        lines.append("_No model calls recorded._")
+    lines.append("")
+
+    # ── operator actions ─────────────────────────────────────────────────────
+    if operator_actions:
+        lines += ["## Operator actions", ""]
+        for action in operator_actions:
+            ts = action.created_at.strftime("%H:%M:%S") if action.created_at else "?"
+            note = f" — {action.note}" if action.note else ""
+            lines.append(f"- `{ts}` **{action.action_type.value}**{note}")
+        lines.append("")
+
+    # ── stages ───────────────────────────────────────────────────────────────
+    lines += ["## Stages", ""]
+    if stages:
+        lines += ["| Stage | Iteration | Status | Model |", "|---|---|---|---|"]
+        for s in stages:
+            model = s.model_name or "—"
+            lines.append(f"| {s.stage_name} | {s.iteration or 1} | {s.status.value} | {model} |")
+    else:
+        lines.append("_No stages recorded._")
+    lines.append("")
+
+    lines += [
+        "---",
+        f"_Generated by grind export-task · run `{run.run_id}`_",
+    ]
+    return "\n".join(lines) + "\n"
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="grind")
+    parser.add_argument(
+        "--version",
+        action="version",
+        version="%(prog)s 0.1.0",
+    )
     parser.add_argument(
         "--log-level",
         default="WARNING",
@@ -983,6 +1402,34 @@ def build_parser() -> argparse.ArgumentParser:
     smoke_group2.add_argument("--no-smoke", dest="smoke", action="store_false")
     verify_self_host.add_argument("--strict", action="store_true")
     verify_self_host.add_argument("--json", action="store_true")
+
+    survey = subparsers.add_parser(
+        "survey",
+        help="Analyse run history and surface workflow patterns from the DuckDB ledger.",
+    )
+    survey.add_argument("--cwd", type=Path)
+    survey.add_argument("--config", dest="config_path", type=Path)
+    survey.add_argument(
+        "--limit",
+        type=int,
+        default=20,
+        help="Number of recent runs to include in trend calculations (default: 20).",
+    )
+    survey.add_argument("--json", action="store_true")
+
+    export_task = subparsers.add_parser(
+        "export-task",
+        help="Export a complete run audit report as a portable markdown file.",
+    )
+    export_task.add_argument("run_id", nargs="?", help="Run ID to export; omit for most recent.")
+    export_task.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Path to write the report to; omit to print to stdout.",
+    )
+    export_task.add_argument("--cwd", type=Path)
+    export_task.add_argument("--config", dest="config_path", type=Path)
 
     return parser
 
@@ -1561,6 +2008,50 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         if payload["overall_status"] != VerificationOverallStatus.PASSED.value:
             return 2
+        return 0
+
+    if args.command == "survey":
+        cwd = args.cwd or Path.cwd()
+        config_path = args.config_path or default_engine_config_path(cwd)
+        config = load_engine_config(config_path)
+        database_path = config.state_path(cwd)
+        if not database_path.exists():
+            print("no grind state database found — run `grind init` first", file=sys.stderr)
+            return 2
+        report = _survey_analytics(
+            database_path=database_path,
+            db_uri=config.state_db_uri(),
+            limit=args.limit,
+        )
+        if args.json:
+            print(json.dumps(report, indent=2, default=str))
+        else:
+            _print_survey_report(report)
+        return 0
+
+    if args.command == "export-task":
+        cwd = args.cwd or Path.cwd()
+        config_path = args.config_path or default_engine_config_path(cwd)
+        config = load_engine_config(config_path)
+        database_path = config.state_path(cwd)
+        if not database_path.exists():
+            print("no grind state database found — run `grind init` first", file=sys.stderr)
+            return 2
+        try:
+            report_md = _export_task_report(
+                database_path=database_path,
+                db_uri=config.state_db_uri(),
+                run_id=getattr(args, "run_id", None),
+            )
+        except ValueError as err:
+            print(str(err), file=sys.stderr)
+            return 2
+        output_path: Path | None = getattr(args, "output", None)
+        if output_path:
+            output_path.write_text(report_md, encoding="utf-8")
+            print(f"exported: {output_path}")
+        else:
+            print(report_md, end="")
         return 0
 
     if args.command != "verify-backend":

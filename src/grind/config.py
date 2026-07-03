@@ -59,6 +59,11 @@ class ValidationConfig(BaseModel):
 class ExecutionConfig(BaseModel):
     max_iterations: int = Field(default=3, ge=1)
     budget_limit_usd: Decimal | None = None
+    # Cap on the number of completed check→act cycles within a single resume
+    # session.  When reached the run holds with max_check_act_cycles before
+    # launching another act stage.  None means no per-session cap (only
+    # max_iterations and diminishing_returns apply).
+    max_check_act_cycles: int | None = Field(default=None, ge=1)
 
 
 class CheckerConfig(BaseModel):
@@ -68,6 +73,13 @@ class CheckerConfig(BaseModel):
     # filesystem delta — no hints from the maker.  Equivalent to Spacedock's
     # `fresh: true` validation stage.  Defaults to False for backward compat.
     fresh_context: bool = False
+    # When adversarial_probe is True the checker prompt includes an extra
+    # adversarial-review section: the checker must identify the implementation's
+    # strongest claim, propose the smallest edit that would invalidate it, and
+    # assess whether the validation suite catches that breakage.  A test_coverage
+    # finding is filed when the suite has a gap; "Refuted nothing material" is
+    # a valid outcome when validation is solid.
+    adversarial_probe: bool = False
 
 
 class AdjudicationConfig(BaseModel):

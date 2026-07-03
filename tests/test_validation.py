@@ -95,7 +95,7 @@ def test_risky_validation_command_is_held_before_execution(tmp_path: Path, monke
         MinimalOrchestrator,
         "_run_do_stage",
         lambda self, *, store, run, task, iteration: DoStageResponsePayload(
-            touched_files=["README.md"],
+            touched_files=["src/grind/cli.py"],
             touched_symbols=[],
             validation_hints=[],
             claims_made=[],
@@ -126,3 +126,90 @@ safe_paths:
     status = orchestrator.hold_reason(run_id=run_outcome.run_id)
     assert status["hold_type"] == "risky_command"
     assert "git reset --hard" in status["hold_reason"]
+
+
+def test_do_stage_scope_violation_triggers_hold(tmp_path: Path, monkeypatch) -> None:
+    """Spec §7.5: do stage touching files outside safe_paths must hold with scope_expansion."""
+    init_engine_workspace(tmp_path)
+    monkeypatch.setattr(
+        "grind.engine.orchestrator.invoke_text_prompt",
+        lambda profile, *, prompt, cwd, timeout_seconds=300: ModelInvocationResult(
+            command=["fake-planner"],
+            stdout='{"plan":"ship it"}',
+            stderr="",
+            returncode=0,
+        ),
+    )
+    # Do stage touches a file outside the declared safe_paths.
+    monkeypatch.setattr(
+        MinimalOrchestrator,
+        "_run_do_stage",
+        lambda self, *, store, run, task, iteration: DoStageResponsePayload(
+            touched_files=["scripts/dangerous.sh", "src/grind/cli.py"],
+            touched_symbols=[],
+            validation_hints=[],
+            claims_made=[],
+            open_uncertainties=[],
+            artifact_refs=[],
+        ),
+    )
+    (tmp_path / ".grind" / "policy" / "project.yaml").write_text(
+        "schema_ver: \"1\"\nvalidation_commands:\n  - command: \"python -m pytest\"\n    risk: safe\n    timeout_seconds: 60\nsafe_paths:\n  - \"src/\"\n  - \"tests/\"\n  - \"pyproject.toml\"\n",
+        encoding="utf-8",
+    )
+    orchestrator = MinimalOrchestrator(cwd=tmp_path)
+
+    run_outcome = orchestrator.run(objective="scope test", source_kind=TaskSourceKind.INLINE)
+    resume_outcome = orchestrator.resume(run_id=run_outcome.run_id)
+
+    assert resume_outcome.final_state.value == "awaiting_operator"
+    status = orchestrator.hold_reason(run_id=run_outcome.run_id)
+    assert status["hold_type"] == "scope_expansion"
+    ctx = status["hold_context"]
+    assert ctx["violation_count"] == 1
+    assert "scripts/dangerous.sh" in ctx["violated_files"]
+    assert "src/grind/cli.py" not in ctx["violated_files"]
+
+
+def test_do_stage_within_safe_paths_does_not_hold(tmp_path: Path, monkeypatch) -> None:
+    """do stage touching only safe files must not trigger a scope_expansion hold."""
+    init_engine_workspace(tmp_path)
+    monkeypatch.setattr(
+        "grind.engine.orchestrator.invoke_text_prompt",
+        lambda profile, *, prompt, cwd, timeout_seconds=300: ModelInvocationResult(
+            command=["fake-planner"],
+            stdout='{"plan":"ship it"}',
+            stderr="",
+            returncode=0,
+        ),
+    )
+    monkeypatch.setattr(
+        MinimalOrchestrator,
+        "_run_do_stage",
+        lambda self, *, store, run, task, iteration: DoStageResponsePayload(
+            touched_files=["src/grind/cli.py", "tests/test_cli.py"],
+            touched_symbols=[],
+            validation_hints=[],
+            claims_made=[],
+            open_uncertainties=[],
+            artifact_refs=[],
+        ),
+    )
+    (tmp_path / ".grind" / "policy" / "project.yaml").write_text(
+        "schema_ver: \"1\"\nvalidation_commands:\n  - command: \"python -m pytest\"\n    risk: safe\n    timeout_seconds: 60\nsafe_paths:\n  - \"src/\"\n  - \"tests/\"\n",
+        encoding="utf-8",
+    )
+    # Patch validation/audit/check so we don't need full model mocks.
+    monkeypatch.setattr(
+        MinimalOrchestrator,
+        "_run_validation_review_cycle",
+        lambda self, *, store, run, task, iteration, observed_delta: ("passed", "stage_fake", []),
+    )
+    orchestrator = MinimalOrchestrator(cwd=tmp_path)
+
+    run_outcome = orchestrator.run(objective="safe scope test", source_kind=TaskSourceKind.INLINE)
+    resume_outcome = orchestrator.resume(run_id=run_outcome.run_id)
+
+    # Should complete without scope_expansion hold.
+    assert resume_outcome.hold_type != "scope_expansion", f"unexpected scope hold: {resume_outcome.hold_context}"
+    assert resume_outcome.final_state.value == "completed"
