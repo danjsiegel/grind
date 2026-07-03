@@ -21,6 +21,7 @@ from grind.models.run import Run
 from grind.models.semantic_audit import SemanticAuditRecord
 from grind.models.stage import Stage
 from grind.models.task import Task
+from grind.models.task_execution import TaskExecution
 from grind.models.transition import TransitionRecord
 from grind.models.validation import ValidationRecord
 from grind.models.worker import Worker
@@ -1390,6 +1391,7 @@ class DuckDBStateStore:
         self.adjudication_panels = AdjudicationPanelRepository(self.connection)
         self.adjudication_votes = AdjudicationVoteRepository(self.connection)
         self.retrieval_queue = RetrievalQueueRepository(self.connection)
+        self.task_executions = TaskExecutionRepository(self.connection)
 
     def close(self) -> None:
         self.connection.close()
@@ -1491,3 +1493,89 @@ def _retrieval_queue_from_row(row: tuple[Any, ...]) -> RetrievalQueueRecord:
         started_at=row[8],
         completed_at=row[9],
     )
+
+
+def _task_execution_from_row(row: tuple[Any, ...]) -> TaskExecution:
+    from grind.models.enums import TaskExecutionStatus
+    return TaskExecution(
+        execution_id=row[0],
+        task_id=row[1],
+        run_id=row[2],
+        worktree_path=row[3],
+        branch=row[4],
+        status=TaskExecutionStatus(row[5]),
+        error=row[6],
+        started_at=row[7],
+        completed_at=row[8],
+        created_at=row[9],
+    )
+
+
+class TaskExecutionRepository:
+    def __init__(self, connection: duckdb.DuckDBPyConnection):
+        self.connection = connection
+
+    def create(self, execution: TaskExecution) -> TaskExecution:
+        self.connection.execute(
+            """
+            INSERT INTO task_executions (
+                execution_id, task_id, run_id, worktree_path, branch,
+                status, error, started_at, completed_at, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                execution.execution_id,
+                execution.task_id,
+                execution.run_id,
+                execution.worktree_path,
+                execution.branch,
+                execution.status.value,
+                execution.error,
+                execution.started_at,
+                execution.completed_at,
+                execution.created_at,
+            ],
+        )
+        return execution
+
+    def get(self, execution_id: str) -> TaskExecution | None:
+        row = self.connection.execute(
+            """
+            SELECT execution_id, task_id, run_id, worktree_path, branch,
+                   status, error, started_at, completed_at, created_at
+            FROM task_executions WHERE execution_id = ?
+            """,
+            [execution_id],
+        ).fetchone()
+        return _task_execution_from_row(row) if row else None
+
+    def list_by_run(self, run_id: str) -> list[TaskExecution]:
+        rows = self.connection.execute(
+            """
+            SELECT execution_id, task_id, run_id, worktree_path, branch,
+                   status, error, started_at, completed_at, created_at
+            FROM task_executions WHERE run_id = ?
+            ORDER BY created_at ASC
+            """,
+            [run_id],
+        ).fetchall()
+        return [_task_execution_from_row(row) for row in rows]
+
+    def mark_running(self, execution_id: str, *, started_at: datetime | None = None) -> None:
+        self.connection.execute(
+            "UPDATE task_executions SET status = 'running', started_at = ? WHERE execution_id = ?",
+            [started_at or _utc_now(), execution_id],
+        )
+
+    def mark_completed(self, execution_id: str, *, completed_at: datetime | None = None) -> None:
+        self.connection.execute(
+            "UPDATE task_executions SET status = 'completed', completed_at = ? WHERE execution_id = ?",
+            [completed_at or _utc_now(), execution_id],
+        )
+
+    def mark_failed(self, execution_id: str, *, error: str, completed_at: datetime | None = None) -> None:
+        self.connection.execute(
+            "UPDATE task_executions SET status = 'failed', error = ?, completed_at = ? WHERE execution_id = ?",
+            [error, completed_at or _utc_now(), execution_id],
+        )
+

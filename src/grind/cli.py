@@ -312,6 +312,9 @@ def _synthesize_legacy_plan_review(*, plan_path: Path, planner_response_path: Pa
 _HOLD_TYPE_LABELS: dict[str, str] = {
     "plan_review": "PLAN REVIEW",
     "scope_expansion": "SCOPE VIOLATION",
+    "scope_overlap": "SCOPE OVERLAP",
+    "merge_conflict": "MERGE CONFLICT",
+    "task_execution_failure": "TASK EXECUTION FAILED",
     "validation_blocked": "VALIDATION BLOCKED",
     "risky_command": "RISKY COMMAND BLOCKED",
     "max_iterations": "MAX ITERATIONS REACHED",
@@ -332,6 +335,16 @@ def _hold_direction(hold_type: str | None, context: dict[str, object]) -> str:
         violated = context.get("violated_files", [])
         n = len(violated) if isinstance(violated, list) else 1
         return f"Do stage touched {n} file(s) outside declared safe_paths"
+    if hold_type == "scope_overlap":
+        pairs = context.get("overlapping_pairs", [])
+        return f"Task scopes overlap between {len(pairs)} task pair(s) — strict enforcement active"
+    if hold_type == "merge_conflict":
+        branch = context.get("branch", "unknown")
+        n_conflicts = len(context.get("conflicts", []))
+        return f"Git merge conflict on branch {branch!r} — {n_conflicts} conflicting file(s)"
+    if hold_type == "task_execution_failure":
+        task_id = context.get("task_id", "unknown")
+        return f"Worktree task {task_id!r} implementer failed"
     if hold_type == "validation_blocked":
         failed = context.get("failed_commands", [])
         n = len(failed) if isinstance(failed, list) else 1
@@ -366,6 +379,12 @@ def _hold_recommendation(hold_type: str | None) -> str:
         return "review plan — approve if scoped and concrete, reject to replan"
     if hold_type == "scope_expansion":
         return "reject — review violated files and tighten safe_paths or abort"
+    if hold_type == "scope_overlap":
+        return "reject — replan with disjoint task scopes or disable strict enforcement"
+    if hold_type == "merge_conflict":
+        return "resolve conflict in repo — then grind resume to continue"
+    if hold_type == "task_execution_failure":
+        return "inspect task artifacts — then grind resume to retry or abort"
     if hold_type == "validation_blocked":
         return "reject — fix failing validation commands before proceeding"
     if hold_type == "risky_command":
@@ -1431,6 +1450,15 @@ def build_parser() -> argparse.ArgumentParser:
     export_task.add_argument("--cwd", type=Path)
     export_task.add_argument("--config", dest="config_path", type=Path)
 
+    worktrees = subparsers.add_parser(
+        "worktrees",
+        help="Show worktree task execution status for a run.",
+    )
+    worktrees.add_argument("run_id", nargs="?", help="Run ID; omit for most recent.")
+    worktrees.add_argument("--cwd", type=Path)
+    worktrees.add_argument("--config", dest="config_path", type=Path)
+    worktrees.add_argument("--json", action="store_true")
+
     return parser
 
 
@@ -2052,6 +2080,67 @@ def main(argv: list[str] | None = None) -> int:
             print(f"exported: {output_path}")
         else:
             print(report_md, end="")
+        return 0
+
+    if args.command == "worktrees":
+        cwd = args.cwd or Path.cwd()
+        config_path = args.config_path or default_engine_config_path(cwd)
+        config = load_engine_config(config_path)
+        database_path = config.state_path(cwd)
+        if not database_path.exists():
+            print("no grind state database found — run `grind init` first", file=sys.stderr)
+            return 2
+        run_id_arg = getattr(args, "run_id", None)
+        with open_state_store(database_path, db_uri=config.state_db_uri()) as store:
+            if run_id_arg:
+                run = store.runs.get(run_id_arg)
+                if run is None:
+                    print(f"run not found: {run_id_arg}", file=sys.stderr)
+                    return 2
+                target_run_id = run_id_arg
+            else:
+                recent = store.runs.list_recent(limit=1)
+                if not recent:
+                    print("no runs in ledger", file=sys.stderr)
+                    return 2
+                target_run_id = recent[0].run_id
+            executions = store.task_executions.list_by_run(target_run_id)
+
+        if args.json:
+            payload = {
+                "run_id": target_run_id,
+                "executions": [
+                    {
+                        "execution_id": e.execution_id,
+                        "task_id": e.task_id,
+                        "branch": e.branch,
+                        "worktree_path": e.worktree_path,
+                        "status": e.status.value,
+                        "error": e.error,
+                        "started_at": e.started_at.isoformat() if e.started_at else None,
+                        "completed_at": e.completed_at.isoformat() if e.completed_at else None,
+                    }
+                    for e in executions
+                ],
+            }
+            print(json.dumps(payload, indent=2))
+        else:
+            bar = "━" * 60
+            print(bar)
+            print(f"Worktree executions — run {target_run_id}")
+            print(bar)
+            if not executions:
+                print("No worktree task executions recorded for this run.")
+                print("(Worktrees are only created when parallelism.enabled=true and")
+                print(" the planner emits a valid task_decomposition block.)")
+            else:
+                header = f"  {'task_id':<14} {'status':<12} {'branch':<40} {'error'}"
+                print(header)
+                print("  " + "─" * 80)
+                for e in executions:
+                    err_short = (e.error or "")[:40]
+                    print(f"  {e.task_id:<14} {e.status.value:<12} {(e.branch or '—'):<40} {err_short}")
+            print(bar)
         return 0
 
     if args.command != "verify-backend":

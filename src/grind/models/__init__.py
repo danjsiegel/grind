@@ -23,8 +23,10 @@ from grind.models.enums import (
     OperatorStatus,
     RunState,
     StageStatus,
+    TaskExecutionStatus,
     TaskSourceKind,
     TaskStatus,
+    WorktreeStatus,
 )
 from grind.models.finding import Finding, FindingEvidence
 from grind.models.invariant import InvariantContract
@@ -37,6 +39,7 @@ from grind.models.semantic_audit import SemanticAuditRecord
 from grind.models.stage import Stage
 from grind.models.stable_id import stable_id
 from grind.models.task import Task
+from grind.models.task_execution import TaskExecution
 from grind.models.transition import TransitionRecord
 from grind.models.validation import ValidationRecord
 from grind.models.worker import Worker
@@ -62,8 +65,10 @@ __all__ = [
     "OperatorStatus",
     "RunState",
     "StageStatus",
+    "TaskExecutionStatus",
     "TaskSourceKind",
     "TaskStatus",
+    "WorktreeStatus",
     # Models
     "ArtifactRecord",
     "AdjudicationPanelRecord",
@@ -81,6 +86,7 @@ __all__ = [
     "SemanticAuditRecord",
     "Stage",
     "Task",
+    "TaskExecution",
     "TransitionRecord",
     "ValidationRecord",
     "Worker",

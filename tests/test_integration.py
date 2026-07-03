@@ -300,6 +300,212 @@ def test_quack_live_server_shared_state_e2e(tmp_path: Path) -> None:
         conn1.close()
 
 
+def test_sequential_worktree_fanout_produces_real_git_branches(tmp_path: Path) -> None:
+    """Checklist item 14: sequential fan-out creates real git worktrees visible to git.
+
+    This test drives the worktrees module directly with a real git repo.
+    Verification is against unfakeable git state (git log, git branch, git worktree list).
+    """
+    import subprocess as _sp
+    from grind.engine.worktrees import (
+        create_worktree,
+        commit_worktree,
+        merge_worktree_branch,
+        remove_worktree,
+        list_worktrees,
+        cleanup_run_worktrees,
+    )
+    from grind.state import bootstrap_state_store, open_state_store
+    from grind.models import TaskExecution
+    from grind.models.enums import TaskExecutionStatus
+
+    # Initialise a real git repo.
+    _sp.run(["git", "init", "--initial-branch=main"], cwd=str(tmp_path), check=True, capture_output=True)
+    _sp.run(["git", "config", "user.email", "grind-test@example.com"], cwd=str(tmp_path), check=True, capture_output=True)
+    _sp.run(["git", "config", "user.name", "GrindTest"], cwd=str(tmp_path), check=True, capture_output=True)
+    (tmp_path / "README.md").write_text("initial", encoding="utf-8")
+    _sp.run(["git", "add", "-A"], cwd=str(tmp_path), check=True, capture_output=True)
+    _sp.run(["git", "commit", "-m", "initial"], cwd=str(tmp_path), check=True, capture_output=True)
+
+    run_id = "run_wt_fanout_e2e"
+    task_ids = ["t1", "t2"]
+
+    # 1. Create two worktrees — verify they appear in `git worktree list`.
+    worktree_paths = {}
+    branches = {}
+    for task_id in task_ids:
+        path, branch = create_worktree(cwd=tmp_path, run_id=run_id, task_id=task_id)
+        worktree_paths[task_id] = path
+        branches[task_id] = branch
+        (path / f"{task_id}_file.py").write_text(f"# task {task_id}", encoding="utf-8")
+
+    # --- Unfakeable verification: git sees the worktrees ---
+    active = list_worktrees(cwd=tmp_path)
+    assert len(active) == 2, f"expected 2 active worktrees, got {len(active)}"
+    active_branches = {wt.branch for wt in active}
+    assert "grind/run_wt_fanout_e2e/t1" in active_branches
+    assert "grind/run_wt_fanout_e2e/t2" in active_branches
+
+    git_branch_out = _sp.run(
+        ["git", "branch", "--list", "grind/*"],
+        cwd=str(tmp_path), capture_output=True, text=True
+    )
+    assert "grind/run_wt_fanout_e2e/t1" in git_branch_out.stdout
+    assert "grind/run_wt_fanout_e2e/t2" in git_branch_out.stdout
+
+    # 2. Commit each worktree.
+    for task_id in task_ids:
+        commit_worktree(worktree_path=worktree_paths[task_id], message=f"grind: task {task_id}")
+
+    # 3. Sequential merge — both branches into HEAD.
+    for task_id in task_ids:
+        merge_worktree_branch(cwd=tmp_path, branch=branches[task_id])
+
+    # --- Unfakeable: git log shows the merge commits ---
+    log_result = _sp.run(
+        ["git", "log", "--oneline", "-6"],
+        cwd=str(tmp_path), capture_output=True, text=True,
+    )
+    log = log_result.stdout
+    assert "grind: merge grind/run_wt_fanout_e2e/t1" in log, f"merge commit missing:\n{log}"
+    assert "grind: merge grind/run_wt_fanout_e2e/t2" in log, f"merge commit missing:\n{log}"
+    assert "grind: task t1" in log
+    assert "grind: task t2" in log
+
+    # --- Files from both tasks are in HEAD ---
+    assert (tmp_path / "t1_file.py").exists(), "t1_file.py not merged into HEAD"
+    assert (tmp_path / "t2_file.py").exists(), "t2_file.py not merged into HEAD"
+
+    # 4. Cleanup — worktrees and branches gone after remove.
+    for task_id in task_ids:
+        remove_worktree(cwd=tmp_path, worktree_path=worktree_paths[task_id], delete_branch=True)
+
+    # --- Unfakeable: no grind/* branches remain ---
+    branch_check = _sp.run(
+        ["git", "branch", "--list", "grind/*"],
+        cwd=str(tmp_path), capture_output=True, text=True,
+    )
+    assert branch_check.stdout.strip() == "", f"branches not cleaned up: {branch_check.stdout}"
+    assert list_worktrees(cwd=tmp_path) == [], "worktrees not cleaned up"
+
+
+def test_decomposition_parser_extracts_valid_block() -> None:
+    """Checklist item 7: _parse_task_decomposition returns None on absent/invalid blocks, valid on good input."""
+    from grind.engine.orchestrator import MinimalOrchestrator
+
+    # No decomposition block → None (single-mode fallback)
+    assert MinimalOrchestrator._parse_task_decomposition('{"plan":"ship it"}') is None
+
+    # A block with mode: single → None (not a fan-out)
+    single_text = '```json\n{"mode":"single","tasks":[]}\n```'
+    assert MinimalOrchestrator._parse_task_decomposition(single_text) is None
+
+    # A valid parallel block with 2 tasks → parses correctly
+    valid_text = '''
+{"plan":"do things"}
+
+```json
+{"mode":"parallel","tasks":[
+  {"task_id":"t1","title":"Task 1","objective":"do A","scope":["src/a/"]},
+  {"task_id":"t2","title":"Task 2","objective":"do B","scope":["src/b/"]}
+]}
+```
+'''
+    decomp = MinimalOrchestrator._parse_task_decomposition(valid_text)
+    assert decomp is not None
+    assert decomp.mode == "parallel"
+    assert len(decomp.tasks) == 2
+    assert decomp.tasks[0].task_id == "t1"
+    assert decomp.tasks[1].scope == ["src/b/"]
+
+    # A block with < 2 tasks → None (not meaningful parallel)
+    one_task = '```json\n{"mode":"parallel","tasks":[{"task_id":"t1","title":"x","objective":"y","scope":[]}]}\n```'
+    assert MinimalOrchestrator._parse_task_decomposition(one_task) is None
+
+
+def test_scopes_overlap_detection() -> None:
+    """_scopes_overlap correctly identifies conflicting task scopes."""
+    from grind.engine.orchestrator import MinimalOrchestrator, TaskDecompositionPayload, TaskItemPayload
+
+    no_overlap = TaskDecompositionPayload(
+        mode="parallel",
+        tasks=[
+            TaskItemPayload(task_id="t1", title="A", objective="a", scope=["src/a/"]),
+            TaskItemPayload(task_id="t2", title="B", objective="b", scope=["src/b/"]),
+        ]
+    )
+    assert MinimalOrchestrator._scopes_overlap(no_overlap) == []
+
+    with_overlap = TaskDecompositionPayload(
+        mode="parallel",
+        tasks=[
+            TaskItemPayload(task_id="t1", title="A", objective="a", scope=["src/"]),
+            TaskItemPayload(task_id="t2", title="B", objective="b", scope=["src/grind/"]),
+        ]
+    )
+    overlaps = MinimalOrchestrator._scopes_overlap(with_overlap)
+    assert len(overlaps) == 1
+    assert set(overlaps[0]) == {"t1", "t2"}
+
+
+def test_task_execution_repository_round_trip(tmp_path: Path) -> None:
+    """Checklist item 4: TaskExecutionRepository creates, reads, and updates rows."""
+    from grind.state import bootstrap_state_store, open_state_store
+    from grind.models import TaskExecution, Run, Task
+    from grind.models.enums import TaskExecutionStatus, RunState, OperatorStatus, TaskSourceKind
+
+    db_path = tmp_path / "grind.duckdb"
+    bootstrap_state_store(db_path)
+
+    with open_state_store(db_path) as store:
+        run = Run(
+            run_id="run_exec_test",
+            repo_path=str(tmp_path),
+            policy_pack_path=str(tmp_path),
+            policy_schema_ver="1",
+            requested_objective="test",
+            state=RunState.DOING,
+            operator_status=OperatorStatus.NONE,
+        )
+        store.runs.create(run)
+        task = Task(
+            task_id="task_exec_test",
+            run_id="run_exec_test",
+            sequence=0,
+            source_kind=TaskSourceKind.INLINE,
+            raw_input="test objective",
+        )
+        store.tasks.create(task)
+
+        execution = TaskExecution(
+            execution_id="exec_001",
+            task_id="task_exec_test",
+            run_id="run_exec_test",
+            worktree_path="/tmp/wt/t1",
+            branch="grind/run_exec_test/t1",
+            status=TaskExecutionStatus.PENDING,
+        )
+        store.task_executions.create(execution)
+
+        retrieved = store.task_executions.get("exec_001")
+        assert retrieved is not None
+        assert retrieved.status == TaskExecutionStatus.PENDING
+        assert retrieved.branch == "grind/run_exec_test/t1"
+
+        store.task_executions.mark_running("exec_001")
+        retrieved = store.task_executions.get("exec_001")
+        assert retrieved.status == TaskExecutionStatus.RUNNING
+        assert retrieved.started_at is not None
+
+        store.task_executions.mark_completed("exec_001")
+        retrieved = store.task_executions.get("exec_001")
+        assert retrieved.status == TaskExecutionStatus.COMPLETED
+
+        by_run = store.task_executions.list_by_run("run_exec_test")
+        assert len(by_run) == 1
+        assert by_run[0].execution_id == "exec_001"
+
+
 def test_run_full_workflow_on_quack(tmp_path: Path, monkeypatch, capsys) -> None:
     """Spec §7.1 acceptance: grind run creates orchestrated state visible from a second Quack client.
 

@@ -44,7 +44,7 @@ def test_bootstrap_state_store_creates_database_and_schema(tmp_path: Path) -> No
     bootstrap_state_store(database_path)
 
     assert database_path.exists()
-    assert current_schema_version(database_path) == 7
+    assert current_schema_version(database_path) == 8
 
     connection = duckdb.connect(str(database_path), read_only=True)
     try:
@@ -296,14 +296,14 @@ def test_bootstrap_state_store_can_route_through_quack_connection(tmp_path: Path
 
     bootstrap_state_store(database_path)
 
-    assert current_schema_version(database_path) == 7
+    assert current_schema_version(database_path) == 8
 
     with open_state_store(database_path) as store:
         row = store.connection.execute(
             "SELECT version FROM schema_version ORDER BY version DESC LIMIT 1"
         ).fetchone()
 
-    assert row == (7,)
+    assert row == (8,)
 
 
 def test_open_state_store_auto_starts_local_quack_when_token_missing(tmp_path: Path, monkeypatch) -> None:
@@ -329,7 +329,7 @@ def test_open_state_store_auto_starts_local_quack_when_token_missing(tmp_path: P
             "SELECT version FROM schema_version ORDER BY version DESC LIMIT 1"
         ).fetchone()
 
-    assert row == (7,)
+    assert row == (8,)
 
 
 def test_bootstrap_state_store_skips_migrations_for_local_quack_when_token_present(tmp_path: Path, monkeypatch) -> None:

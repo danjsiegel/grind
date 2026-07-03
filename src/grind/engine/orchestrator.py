@@ -54,6 +54,8 @@ from grind.models import (
     Stage,
     StageStatus,
     Task,
+    TaskExecution,
+    TaskExecutionStatus,
     TaskSourceKind,
     TaskStatus,
     TransitionRecord,
@@ -61,6 +63,15 @@ from grind.models import (
     Worker,
     WorkspaceCheckpoint,
     stable_id,
+)
+from grind.engine.worktrees import (
+    WorktreeMergeConflictError,
+    cleanup_run_worktrees,
+    commit_worktree,
+    create_worktree,
+    merge_worktree_branch,
+    remove_worktree,
+    worktree_branch,
 )
 from grind.policy import PolicyLoader
 from grind.policy.models import PolicyPack, ValidationCommandSpec
@@ -263,6 +274,20 @@ class ImplementerValidationHintPayload(BaseModel):
 class ImplementerClaimPayload(BaseModel):
     claim: str = Field(min_length=1)
     evidence: str = Field(min_length=1)
+
+
+class TaskItemPayload(BaseModel):
+    """One task in a planner-emitted task decomposition."""
+    task_id: str = Field(min_length=1)
+    title: str = Field(min_length=1)
+    objective: str = Field(min_length=1)
+    scope: list[str] = Field(default_factory=list)
+
+
+class TaskDecompositionPayload(BaseModel):
+    """Structured decomposition optionally appended to the planner response."""
+    mode: str = "single"  # "parallel" | "single"
+    tasks: list[TaskItemPayload] = Field(default_factory=list)
 
 
 class DoStageResponsePayload(BaseModel):
@@ -522,7 +547,10 @@ class MinimalOrchestrator:
         plan_artifact_id = _prefixed_id("artifact")
         checkpoint_artifact_id = _prefixed_id("artifact")
 
-        planning_prompt = self._planning_prompt(objective)
+        planning_prompt = self._planning_prompt(
+            objective,
+            request_decomposition=self.config.parallelism.enabled,
+        )
         prompt_artifact = self.artifact_store.write_text(
             run_id=run_id,
             artifact_id=prompt_artifact_id,
@@ -701,15 +729,27 @@ class MinimalOrchestrator:
                             "plan_artifact_id": plan_artifact.artifact_id,
                         },
                     )
-                    final_state = RunState.AWAITING_OPERATOR
-                    final_operator_status = OperatorStatus.HOLD
-                    final_hold_type = HoldType.PLAN_REVIEW.value
-                    final_hold_reason = "awaiting operator review of planner output"
+                    # Parse task decomposition now; store in hold_context so resume
+                    # can fan-out without re-reading artifacts.
+                    decomposition_json: dict | None = None
+                    if self.config.parallelism.enabled:
+                        decomp = self._parse_task_decomposition(response_content)
+                        if decomp is not None and decomp.mode == "parallel" and len(decomp.tasks) >= 2:
+                            decomposition_json = decomp.model_dump(mode="json")
+                            _logger.info(
+                                "planner decomposition  run=%s  tasks=%d",
+                                run_id, len(decomp.tasks),
+                            )
                     final_hold_context = {
                         "planning_stage_id": planning_stage_id,
                         "response_artifact_id": response_artifact.artifact_id,
                         "plan_artifact_id": plan_artifact.artifact_id,
+                        "task_decomposition": decomposition_json,
                     }
+                    final_state = RunState.AWAITING_OPERATOR
+                    final_operator_status = OperatorStatus.HOLD
+                    final_hold_type = HoldType.PLAN_REVIEW.value
+                    final_hold_reason = "awaiting operator review of planner output"
 
         outcome = RunOutcome(
             run_id=run_id,
@@ -814,6 +854,18 @@ class MinimalOrchestrator:
                     )
                     iteration = max(run.iteration_count + 1, 1)
 
+                    # Extract task decomposition from plan hold_context if available.
+                    _plan_hold_context = run.current_hold_context or {}
+                    _decomp_data = _plan_hold_context.get("task_decomposition")
+                    _decomposition: TaskDecompositionPayload | None = None
+                    if _decomp_data and self.config.parallelism.enabled:
+                        try:
+                            _decomposition = TaskDecompositionPayload.model_validate(_decomp_data)
+                            if _decomposition.mode != "parallel" or len(_decomposition.tasks) < 2:
+                                _decomposition = None
+                        except Exception:
+                            _decomposition = None
+
                     if resuming_from_plan_review:
                         self._transition(
                             store=store,
@@ -828,15 +880,71 @@ class MinimalOrchestrator:
                             run_id=run_id,
                             from_state=RunState.PLAN_READY,
                             to_state=RunState.DOING,
-                            reason="resume entered implementer do stage",
+                            reason=(
+                                f"resume entered implementer do stage"
+                                + (f" ({len(_decomposition.tasks)}-task sequential worktree fan-out)" if _decomposition else "")
+                            ),
                             operator_status=OperatorStatus.NONE,
                         )
+
+                        # --- Scope overlap check for strict enforcement ---
+                        if _decomposition and self.config.parallelism.scope_enforcement == "strict":
+                            _overlaps = self._scopes_overlap(_decomposition)
+                            if _overlaps:
+                                self._transition(
+                                    store=store,
+                                    run_id=run_id,
+                                    from_state=RunState.DOING,
+                                    to_state=RunState.AWAITING_OPERATOR,
+                                    reason=f"{HoldType.SCOPE_OVERLAP.value}: overlapping task scopes detected under strict enforcement",
+                                    operator_status=OperatorStatus.HOLD,
+                                    hold_type=HoldType.SCOPE_OVERLAP,
+                                    hold_context={
+                                        "overlapping_pairs": [list(p) for p in _overlaps],
+                                    },
+                                )
+                                store.tasks.update_status(task.task_id, status=TaskStatus.IN_PROGRESS.value)
+                                return make_resume_outcome(
+                                    validation_stage_id="",
+                                    final_state=RunState.AWAITING_OPERATOR,
+                                    operator_status=OperatorStatus.HOLD,
+                                )
+
                         try:
-                            do_output = self._run_do_stage(
+                            if _decomposition:
+                                do_output = self._run_do_stage_sequential_worktrees(
+                                    store=store,
+                                    run=run,
+                                    task=task,
+                                    iteration=iteration,
+                                    decomposition=_decomposition,
+                                )
+                            else:
+                                do_output = self._run_do_stage(
+                                    store=store,
+                                    run=run,
+                                    task=task,
+                                    iteration=iteration,
+                                )
+                        except WorktreeMergeConflictError as merge_error:
+                            self._transition(
                                 store=store,
-                                run=run,
-                                task=task,
-                                iteration=iteration,
+                                run_id=run_id,
+                                from_state=RunState.DOING,
+                                to_state=RunState.AWAITING_OPERATOR,
+                                reason=f"{HoldType.MERGE_CONFLICT.value}: {merge_error}",
+                                operator_status=OperatorStatus.HOLD,
+                                hold_type=HoldType.MERGE_CONFLICT,
+                                hold_context={
+                                    "branch": merge_error.branch,
+                                    "conflicts": merge_error.conflicts,
+                                },
+                            )
+                            store.tasks.update_status(task.task_id, status=TaskStatus.IN_PROGRESS.value)
+                            return make_resume_outcome(
+                                validation_stage_id="",
+                                final_state=RunState.AWAITING_OPERATOR,
+                                operator_status=OperatorStatus.HOLD,
                             )
                         except ValueError as error:
                             self._transition(
@@ -1475,7 +1583,10 @@ class MinimalOrchestrator:
             prompt_artifact_id = _prefixed_id("artifact")
             response_artifact_id = _prefixed_id("artifact")
             plan_artifact_id = _prefixed_id("artifact")
-            planning_prompt = self._planning_prompt(task.raw_input)
+            planning_prompt = self._planning_prompt(
+                task.raw_input,
+                request_decomposition=self.config.parallelism.enabled,
+            )
 
             store.operator_actions.create(
                 OperatorActionRecord(
@@ -1796,6 +1907,131 @@ class MinimalOrchestrator:
             return self.artifact_store.read_text(latest)
         except Exception:
             return None
+
+    def _run_do_stage_sequential_worktrees(
+        self,
+        *,
+        store: object,
+        run: Run,
+        task: Task,
+        iteration: int,
+        decomposition: TaskDecompositionPayload,
+    ) -> DoStageResponsePayload:
+        """Sequential worktree fan-out: one worktree per task, merged in sequence.
+
+        Each task gets its own git worktree + branch.  The implementer runs in
+        the worktree directory with a task-scoped objective.  After all tasks
+        complete, branches are merged back into HEAD in sequence.  Worktrees are
+        cleaned up on success.  On merge conflict, WorktreeMergeConflictError is
+        raised and the caller is responsible for the hold.
+        """
+        all_touched: list[str] = []
+        all_symbols: list[str] = []
+        all_claims: list = []
+        execution_ids: list[str] = []
+
+        policy_pack = self._policy_pack_for_run(run)
+
+        # 1. Create worktrees and task_executions for all tasks first.
+        task_items = decomposition.tasks
+        created_worktrees: list[tuple[str, str, str]] = []  # (task_id, wt_path, branch)
+        for item in task_items:
+            execution_id = _prefixed_id("exec")
+            wt_path, branch = create_worktree(
+                cwd=self.cwd,
+                run_id=run.run_id,
+                task_id=item.task_id,
+            )
+            exec_record = TaskExecution(
+                execution_id=execution_id,
+                task_id=task.task_id,
+                run_id=run.run_id,
+                worktree_path=str(wt_path),
+                branch=branch,
+                status=TaskExecutionStatus.PENDING,
+            )
+            store.task_executions.create(exec_record)
+            execution_ids.append(execution_id)
+            created_worktrees.append((item.task_id, str(wt_path), branch))
+            _logger.info(
+                "worktree_created  run=%s  task=%s  branch=%s  path=%s",
+                run.run_id, item.task_id, branch, wt_path,
+            )
+
+        # 2. Execute the implementer in each worktree sequentially.
+        implementer = self._required_model("implementer")
+        for idx, (item, (_, wt_path_str, branch)) in enumerate(zip(task_items, created_worktrees)):
+            execution_id = execution_ids[idx]
+            wt_path = Path(wt_path_str)
+            store.task_executions.mark_running(execution_id)
+
+            prompt = self._do_prompt(
+                objective=item.objective,
+                approved_plan=None,
+                safe_paths=item.scope if item.scope else (policy_pack.safe_paths if policy_pack else None),
+            )
+
+            _logger.info(
+                "invoke  run=%s  stage=doing(worktree)  task=%s  provider=%s  model=%s",
+                run.run_id, item.task_id, implementer.provider, implementer.model,
+            )
+            try:
+                # Run implementer with worktree as cwd so it operates in the branch.
+                import grind.providers as _providers_mod
+                result = _providers_mod.invoke_text_prompt(
+                    implementer,
+                    prompt=prompt,
+                    cwd=wt_path,
+                    timeout_seconds=implementer.timeout_seconds,
+                )
+                payload = DoStageResponsePayload.model_validate(
+                    extract_json_output(result.stdout)
+                )
+            except Exception as exc:
+                store.task_executions.mark_failed(execution_id, error=str(exc))
+                # Clean up remaining worktrees before surfacing the error.
+                for _, remaining_path, _ in created_worktrees[idx:]:
+                    remove_worktree(cwd=self.cwd, worktree_path=Path(remaining_path), delete_branch=True)
+                raise ValueError(
+                    f"worktree task {item.task_id!r} implementer failed: {exc}"
+                ) from exc
+
+            # Commit the worktree.
+            commit_msg = f"grind: task {item.task_id} — {item.title}"
+            commit_worktree(worktree_path=wt_path, message=commit_msg)
+            store.task_executions.mark_completed(execution_id)
+
+            all_touched.extend(payload.touched_files)
+            all_symbols.extend(payload.touched_symbols)
+            all_claims.extend(payload.claims_made)
+
+            _logger.info(
+                "worktree_committed  run=%s  task=%s  files=%d",
+                run.run_id, item.task_id, len(payload.touched_files),
+            )
+
+        # 3. Sequential merge — each branch into HEAD.
+        for _, _, branch in created_worktrees:
+            _logger.info("worktree_merge  run=%s  branch=%s", run.run_id, branch)
+            merge_worktree_branch(cwd=self.cwd, branch=branch)
+
+        # 4. Cleanup worktrees and branches after successful merge.
+        for _, wt_path_str, _ in created_worktrees:
+            remove_worktree(cwd=self.cwd, worktree_path=Path(wt_path_str), delete_branch=True)
+
+        _logger.info(
+            "worktree_fanout_complete  run=%s  tasks=%d  total_files=%d",
+            run.run_id, len(task_items), len(all_touched),
+        )
+
+        return DoStageResponsePayload(
+            touched_files=list(dict.fromkeys(all_touched)),  # deduplicated, order-stable
+            touched_symbols=list(dict.fromkeys(all_symbols)),
+            validation_hints=[],
+            claims_made=all_claims,
+            open_uncertainties=[],
+            artifact_refs=[],
+        )
 
     def _run_do_stage(
         self,
@@ -3274,7 +3510,23 @@ class MinimalOrchestrator:
             raise ValueError(f"model profile not configured: {role}")
         return profile
 
-    def _planning_prompt(self, objective: str) -> str:
+    def _planning_prompt(self, objective: str, *, request_decomposition: bool = False) -> str:
+        decomposition_section = ""
+        if request_decomposition:
+            decomposition_section = (
+                "\n\nTask decomposition (REQUIRED when the objective has independent sub-tasks):\n"
+                "After the plan JSON, append a SECOND JSON block fenced with ```json ... ``` containing a task_decomposition.\n"
+                "Only emit this block when the work can genuinely be split into independent tracks.\n"
+                "Do NOT emit it for single-concern objectives — the orchestrator will use single mode.\n\n"
+                "task_decomposition schema:\n"
+                '{"mode":"parallel","tasks":[{"task_id":"t1","title":"short label","objective":"what this task must accomplish","scope":["src/grind/foo/","tests/test_foo.py"]}]}\n'
+                "Rules for decomposition:\n"
+                "- mode must be 'parallel' or 'single'. Use 'single' when tasks cannot be safely separated.\n"
+                "- task_id values must be unique short strings (e.g. 't1', 't2').\n"
+                "- scope is a list of path prefixes this task may modify. Scopes MUST NOT overlap between tasks.\n"
+                "- If scopes would overlap, use mode: 'single' instead of creating unsafe parallel tracks.\n"
+                "- Minimum 2 tasks for mode: 'parallel' to be meaningful.\n"
+            )
         return (
             "You are planning a grind task. Produce a concise actionable implementation plan for the current repository.\n\n"
             f"Repository: {self.cwd}\n"
@@ -3291,6 +3543,7 @@ class MinimalOrchestrator:
             "- Return exactly one JSON object with this shape and nothing else: {\"plan\":\"step-by-step implementation plan including focused validation\"}.\n"
             "- The value of \"plan\" must contain only the final plan, not chain-of-thought, exploration notes, or tool transcript.\n"
             "- Prefer concrete steps over narrative.\n"
+            + decomposition_section
         )
 
     def _do_prompt(
@@ -3507,8 +3760,62 @@ class MinimalOrchestrator:
         return bool(previous_actionable_ids) and current_actionable_ids == previous_actionable_ids
 
     @staticmethod
-    def _safe_path_violations(
-        touched_files: list[str],
+    def _parse_task_decomposition(text: str) -> TaskDecompositionPayload | None:
+        """Extract a task_decomposition JSON block from planner response text.
+
+        The planner may embed the decomposition in a fenced ```json ... ``` block
+        after the plan JSON.  Returns None (single-mode fallback) when no valid
+        block is found or when mode != 'parallel'.
+        """
+        import re as _re
+        # Find all ```json ... ``` blocks in the text.
+        blocks = _re.findall(r"```json\s*(.*?)\s*```", text, _re.DOTALL)
+        for block in blocks:
+            block = block.strip()
+            if not block:
+                continue
+            try:
+                parsed = json.loads(block)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(parsed, dict):
+                continue
+            if "task_decomposition" in parsed:
+                parsed = parsed["task_decomposition"]
+            if not isinstance(parsed, dict):
+                continue
+            if parsed.get("mode") not in ("parallel", "sequential"):
+                continue
+            tasks = parsed.get("tasks", [])
+            if not isinstance(tasks, list) or len(tasks) < 2:
+                continue
+            try:
+                return TaskDecompositionPayload.model_validate(parsed)
+            except Exception:
+                continue
+        return None
+
+    @staticmethod
+    def _scopes_overlap(decomposition: TaskDecompositionPayload) -> list[tuple[str, str]]:
+        """Return pairs of task_ids whose scope paths overlap."""
+        overlaps: list[tuple[str, str]] = []
+        tasks = decomposition.tasks
+        for i, task_a in enumerate(tasks):
+            for task_b in tasks[i + 1:]:
+                for path_a in task_a.scope:
+                    for path_b in task_b.scope:
+                        a_prefix = path_a.rstrip("/") + "/"
+                        b_prefix = path_b.rstrip("/") + "/"
+                        if path_a == path_b or a_prefix.startswith(b_prefix) or b_prefix.startswith(a_prefix):
+                            overlaps.append((task_a.task_id, task_b.task_id))
+                            break
+                    else:
+                        continue
+                    break
+        return overlaps
+
+    @staticmethod
+    def _safe_path_violations(        touched_files: list[str],
         safe_paths: list[str] | None,
     ) -> list[str]:
         """Return files that fall outside all declared safe_path prefixes.

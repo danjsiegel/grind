@@ -181,3 +181,23 @@ class HoldType(StrEnum):
     DIMINISHING_RETURNS = "diminishing_returns"
     CHECKPOINT_UNAVAILABLE = "checkpoint_unavailable"
     MAX_CHECK_ACT_CYCLES = "max_check_act_cycles"
+    # Worktree fleet holds (V8)
+    MERGE_CONFLICT = "merge_conflict"
+    SCOPE_OVERLAP = "scope_overlap"
+    TASK_EXECUTION_FAILURE = "task_execution_failure"
+
+
+class WorktreeStatus(StrEnum):
+    NONE = "none"
+    PENDING = "pending"
+    ACTIVE = "active"
+    COMMITTED = "committed"
+    MERGED = "merged"
+    FAILED = "failed"
+
+
+class TaskExecutionStatus(StrEnum):
+    PENDING = "pending"
+    RUNNING = "running"
+    COMPLETED = "completed"
+    FAILED = "failed"

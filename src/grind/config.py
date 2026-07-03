@@ -102,6 +102,19 @@ class ModelProfileConfig(BaseModel):
     timeout_seconds: int = Field(default=300, ge=30)
 
 
+class ParallelismConfig(BaseModel):
+    # When enabled, the planner is asked to emit a task_decomposition JSON block
+    # and the orchestrator fans out to one git worktree per task before merging.
+    # Defaults to disabled (single-mode — zero behavior change).
+    enabled: bool = False
+    max_workers: int = Field(default=1, ge=1)
+    # advisory: scope overlaps are logged but do not block fan-out.
+    # strict: overlapping task scopes hold the run with scope_overlap.
+    scope_enforcement: Literal["advisory", "strict"] = "advisory"
+    # When True, each worktree runs its acceptance_checks before merge.
+    per_task_validation: bool = False
+
+
 def default_model_profiles() -> dict[str, ModelProfileConfig]:
     return {
     "planner": ModelProfileConfig(provider="github_cli", model=DEFAULT_GITHUB_MODEL),
@@ -130,6 +143,7 @@ class EngineConfig(BaseModel):
     execution: ExecutionConfig = Field(default_factory=ExecutionConfig)
     checker: CheckerConfig = Field(default_factory=CheckerConfig)
     adjudication: AdjudicationConfig = Field(default_factory=AdjudicationConfig)
+    parallelism: ParallelismConfig = Field(default_factory=ParallelismConfig)
     models: dict[str, ModelProfileConfig] = Field(default_factory=default_model_profiles)
 
     def state_db_uri(self) -> str | None:
