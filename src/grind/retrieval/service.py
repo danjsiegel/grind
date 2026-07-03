@@ -29,6 +29,7 @@ class LanceDBRetrievalService:
         "adjudication_report": "run_summaries",
         "act_output": "run_summaries",
         "validation_output": "run_summaries",
+        "agentsview_session": "run_summaries",
     }
     WORKSPACE_DOC_COLLECTION = "docs_chunks"
     WORKSPACE_SPEC_COLLECTION = "spec_chunks"

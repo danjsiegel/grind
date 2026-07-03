@@ -23,7 +23,7 @@ classifiers = [
   "Topic :: Software Development :: Libraries :: Application Frameworks",
 ]
 dependencies = [
-  "duckdb>=1.5.4,<2",
+  "duckdb==1.5.4",
   "lancedb>=0.6,<1",
   "pydantic>=2.11,<3",
   "pytz>=2024,<2026",
@@ -41,3 +41,9 @@ dev = [
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+
+[tool.uv]
+package = true
+
+[tool.uv.sources]
+# No external uv sources needed — grind is installed from the local tree.

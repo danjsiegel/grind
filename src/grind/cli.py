@@ -15,6 +15,7 @@ from pathlib import Path
 from grind.config import EngineConfig, default_engine_config_path, init_engine_workspace, load_engine_config
 from grind.engine.orchestrator import MinimalOrchestrator
 from grind.models import OperatorStatus, Run, RunState, Worker
+from grind.models.retrieval import RetrievalQueueRecord
 from grind.models.enums import TaskSourceKind
 from grind.providers import extract_text_output
 from grind.retrieval import LanceDBRetrievalService
@@ -1459,6 +1460,17 @@ def build_parser() -> argparse.ArgumentParser:
     worktrees.add_argument("--config", dest="config_path", type=Path)
     worktrees.add_argument("--json", action="store_true")
 
+    session_bridge = subparsers.add_parser(
+        "session-bridge",
+        help="Correlate AgentsView agent sessions with a grind run.",
+    )
+    session_bridge.add_argument("run_id", nargs="?", help="Run ID; omit for most recent.")
+    session_bridge.add_argument("--run-id", dest="run_id_flag", default=None, help="Run ID (flag form; consistent with other commands).")
+    session_bridge.add_argument("--agentsview-db", dest="agentsview_db", type=Path, default=None)
+    session_bridge.add_argument("--cwd", type=Path)
+    session_bridge.add_argument("--config", dest="config_path", type=Path)
+    session_bridge.add_argument("--json", action="store_true")
+
     return parser
 
 
@@ -2141,6 +2153,114 @@ def main(argv: list[str] | None = None) -> int:
                     err_short = (e.error or "")[:40]
                     print(f"  {e.task_id:<14} {e.status.value:<12} {(e.branch or '—'):<40} {err_short}")
             print(bar)
+        return 0
+
+    if args.command == "session-bridge":
+        from grind.providers.agentsview import AgentsViewBridge, AgentsViewBridgeError
+        import secrets as _secrets
+
+        cwd = args.cwd or Path.cwd()
+        config_path = args.config_path or default_engine_config_path(cwd)
+        config = load_engine_config(config_path)
+        database_path = config.state_path(cwd)
+
+        # --run-id flag takes precedence over positional run_id argument.
+        resolved_run_id: str | None = getattr(args, "run_id_flag", None) or getattr(args, "run_id", None)
+
+        # DB path resolution: --agentsview-db > env var > ~/.agentsview/sessions.duckdb
+        db_path: Path | None = args.agentsview_db
+        if db_path is None:
+            env_val = os.environ.get("AGENTSVIEW_DUCKDB_PATH")
+            if env_val:
+                db_path = Path(env_val)
+        if db_path is None:
+            db_path = Path.home() / ".agentsview" / "sessions.duckdb"
+
+        if not db_path.exists():
+            print("no AgentsView DuckDB mirror found — run: agentsview duckdb push")
+            return 0
+
+        try:
+            bridge = AgentsViewBridge(db_path=db_path)
+        except AgentsViewBridgeError as exc:
+            print(str(exc))
+            return 0
+
+        # Resolve run
+        if not database_path.exists():
+            print("no grind state database found — run `grind init` first", file=sys.stderr)
+            return 2
+
+        with open_state_store(database_path, db_uri=config.state_db_uri()) as store:
+            if resolved_run_id:
+                run = store.runs.get(resolved_run_id)
+                if run is None:
+                    print(f"run not found: {resolved_run_id}", file=sys.stderr)
+                    return 2
+            else:
+                recent = store.runs.list_recent(limit=1)
+                if not recent:
+                    print("no runs in ledger", file=sys.stderr)
+                    return 2
+                run = recent[0]
+
+        sessions = bridge.sessions_for_run(run=run)
+
+        # Write artifacts + enqueue retrieval for each session
+        if sessions:
+            from grind.artifacts import LocalArtifactStore
+            artifacts_root = config.artifacts_root(cwd)
+            artifact_store = LocalArtifactStore(artifacts_root)
+            with open_state_store(database_path, db_uri=config.state_db_uri()) as store:
+                for session in sessions:
+                    session_id_slug = str(session["id"])[:16]
+                    artifact_id = f"agentsview_session_{session_id_slug}_{_secrets.token_hex(4)}"
+                    artifact = artifact_store.write_text(
+                        run_id=run.run_id,
+                        artifact_id=artifact_id,
+                        artifact_type="agentsview_session",
+                        content=bridge.session_summary_text(session),
+                    )
+                    store.artifacts.create(artifact)
+                    store.retrieval_queue.create(
+                        RetrievalQueueRecord(
+                            queue_id=f"queue_{_secrets.token_hex(8)}",
+                            run_id=run.run_id,
+                            artifact_id=artifact_id,
+                            collection="run_summaries",
+                        )
+                    )
+
+        if args.json:
+            print(json.dumps(
+                {
+                    "run_id": run.run_id,
+                    "sessions": [
+                        {k: (v.isoformat() if hasattr(v, "isoformat") else v) for k, v in s.items()}
+                        for s in sessions
+                    ],
+                },
+                indent=2,
+            ))
+        else:
+            if not sessions:
+                print(f"no AgentsView sessions overlap with run {run.run_id}")
+            else:
+                bar = "━" * 80
+                print(bar)
+                print(
+                    f"{'session id':<36} {'agent':<18} {'started_at':<22} "
+                    f"{'ended_at':<22} {'tokens':>8} {'outcome':<12} {'health'}"
+                )
+                print(bar)
+                for s in sessions:
+                    tokens_str = str(s.get("total_output_tokens") or "—")
+                    print(
+                        f"{s['id']:<36} {(s['agent'] or ''):<18} "
+                        f"{str(s['started_at'])[:19]:<22} {str(s['ended_at'])[:19]:<22} "
+                        f"{tokens_str.rjust(8)} {(s['outcome'] or ''):<12} {s.get('health_grade') or ''}"
+                    )
+                print(bar)
         return 0
 
     if args.command != "verify-backend":

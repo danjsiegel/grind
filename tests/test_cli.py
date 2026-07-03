@@ -2536,3 +2536,146 @@ def test_export_task_writes_to_output_file(tmp_path: Path, monkeypatch, capsys) 
     assert "# Run Report" in content
     assert "## Objective" in content
     assert f"exported: {output_file}" in captured.out
+
+
+def test_session_bridge_returns_empty_when_no_db(tmp_path: Path, monkeypatch, capsys) -> None:
+    """session-bridge exits 0 with a helpful message when no AgentsView DB is present."""
+    # Ensure env var is not set and the default path doesn't exist
+    monkeypatch.delenv("AGENTSVIEW_DUCKDB_PATH", raising=False)
+    # Point home to tmp_path so ~/.agentsview/sessions.duckdb is guaranteed absent
+    monkeypatch.setattr("pathlib.Path.home", staticmethod(lambda: tmp_path))
+
+    exit_code = main(["session-bridge", "--cwd", str(tmp_path)])
+    captured = capsys.readouterr()
+
+    assert exit_code == 0
+    assert "no AgentsView DuckDB mirror found" in captured.out
+
+
+def test_session_bridge_links_overlapping_sessions(tmp_path: Path, monkeypatch, capsys) -> None:
+    """session-bridge returns only sessions that temporally overlap with the grind run."""
+    import duckdb
+    from datetime import datetime, timezone, timedelta
+    from grind.config import load_engine_config, default_engine_config_path
+    from grind.state import open_state_store
+
+    # ── Monkeypatch so grind run completes quickly ──────────────────────────
+    monkeypatch.setattr(
+        "grind.engine.orchestrator.invoke_text_prompt",
+        lambda profile, *, prompt, cwd, timeout_seconds=300: ModelInvocationResult(
+            command=["fake-planner"],
+            stdout='{"plan":"ship it"}',
+            stderr="",
+            returncode=0,
+        ),
+    )
+    monkeypatch.delenv("AGENTSVIEW_DUCKDB_PATH", raising=False)
+
+    # ── Create a grind run ───────────────────────────────────────────────────
+    run_exit = main(["run", "ship it", "--cwd", str(tmp_path), "--json"])
+    run_payload = json.loads(capsys.readouterr().out)
+    assert run_exit == 0
+    run_id = run_payload["run_id"]
+
+    # ── Fetch run timestamps from the state store ────────────────────────────
+    config = load_engine_config(default_engine_config_path(tmp_path))
+    database_path = config.state_path(tmp_path)
+    with open_state_store(database_path, db_uri=config.state_db_uri()) as store:
+        run = store.runs.get(run_id)
+    assert run is not None
+
+    # ── Build an AgentsView DuckDB with one overlapping and one non-overlapping session ──
+    sessions_db_path = tmp_path / "sessions.duckdb"
+    conn = duckdb.connect(str(sessions_db_path))
+    conn.execute(
+        """
+        CREATE TABLE sessions (
+            id TEXT,
+            project TEXT,
+            agent TEXT,
+            machine TEXT,
+            started_at TIMESTAMPTZ,
+            ended_at TIMESTAMPTZ,
+            message_count INTEGER,
+            user_message_count INTEGER,
+            health_score INTEGER,
+            health_grade TEXT,
+            outcome TEXT,
+            total_output_tokens INTEGER,
+            parent_session_id TEXT,
+            deleted_at TIMESTAMPTZ
+        )
+        """
+    )
+
+    # Overlapping: started before run ends, ended after run starts
+    overlap_start = run.created_at - timedelta(minutes=5)
+    overlap_end = run.updated_at + timedelta(minutes=5)
+    conn.execute(
+        "INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            "session-overlap-001",
+            "my-project",
+            "kilo",
+            "dev-machine",
+            overlap_start.isoformat(),
+            overlap_end.isoformat(),
+            10,
+            3,
+            90,
+            "A",
+            "completed",
+            1500,
+            None,
+            None,
+        ],
+    )
+
+    # Non-overlapping: entirely before the run
+    before_start = run.created_at - timedelta(hours=2)
+    before_end = run.created_at - timedelta(hours=1)
+    conn.execute(
+        "INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            "session-before-002",
+            "my-project",
+            "kilo",
+            "dev-machine",
+            before_start.isoformat(),
+            before_end.isoformat(),
+            5,
+            2,
+            80,
+            "B",
+            "completed",
+            500,
+            None,
+            None,
+        ],
+    )
+    conn.close()
+
+    # ── Run session-bridge ───────────────────────────────────────────────────
+    bridge_exit = main(
+        [
+            "session-bridge",
+            run_id,
+            "--agentsview-db",
+            str(sessions_db_path),
+            "--json",
+            "--cwd",
+            str(tmp_path),
+        ]
+    )
+    bridge_payload = json.loads(capsys.readouterr().out)
+
+    assert bridge_exit == 0
+    assert bridge_payload["run_id"] == run_id
+    assert len(bridge_payload["sessions"]) == 1
+    assert bridge_payload["sessions"][0]["id"] == "session-overlap-001"
+
+    # Verify artifact was written to the grind ledger
+    with open_state_store(database_path, db_uri=config.state_db_uri()) as store:
+        artifacts = store.artifacts.list_by_run(run_id)
+    agentsview_artifacts = [a for a in artifacts if a.artifact_type == "agentsview_session"]
+    assert len(agentsview_artifacts) == 1

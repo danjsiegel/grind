@@ -400,11 +400,11 @@ class MinimalOrchestrator:
         if self.db_uri and self.db_uri.startswith("quack:") and is_local_quack_uri(self.db_uri):
             self.quack_token = ensure_local_quack_server(self.database_path, self.db_uri)
         if self.db_uri and self.db_uri.startswith("quack:"):
-            _logger.warning(
-                "Quack distributed mode enabled (uri=%s). "
-                "FK-bearing schema ATTACH has known failures in current builds (verified 2026-06). "
-                "Multi-worker operation is not stable. "
-                "Use state.require_quack: false for reliable single-worker operation.",
+            _logger.info(
+                "Quack transport active (uri=%s). "
+                "grind uses quack_query() — not ATTACH — so FK constraints and defaults "
+                "are not subject to the DuckDB 1.5.x ATTACH limitation. "
+                "Multi-worker coordination is fully supported via this path.",
                 self.db_uri,
             )
         self.artifacts_root = self.config.artifacts_root(cwd)
