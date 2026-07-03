@@ -309,6 +309,99 @@ def _synthesize_legacy_plan_review(*, plan_path: Path, planner_response_path: Pa
     return synthesized_path
 
 
+_HOLD_TYPE_LABELS: dict[str, str] = {
+    "plan_review": "PLAN REVIEW",
+    "validation_blocked": "VALIDATION BLOCKED",
+    "risky_command": "RISKY COMMAND BLOCKED",
+    "max_iterations": "MAX ITERATIONS REACHED",
+    "budget_exceeded": "BUDGET EXCEEDED",
+    "diminishing_returns": "DIMINISHING RETURNS",
+    "critical_disagreement": "CRITICAL DISAGREEMENT",
+    "lease_conflict": "LEASE CONFLICT",
+    "manual": "MANUAL HOLD",
+}
+
+_HOLD_TYPE_DESCRIPTIONS: dict[str, str] = {
+    "plan_review": "The planner submitted a proposal. Review the plan and approve or reject before implementation proceeds.",
+    "validation_blocked": "A validation command failed. Inspect the output, fix the issue, or adjust the validation command.",
+    "risky_command": "A command classified as risky was blocked. Review and either allow it via policy or choose an alternative.",
+    "max_iterations": "The run hit the configured iteration limit without passing all checks. Approve to extend or abort.",
+    "budget_exceeded": "Total estimated cost exceeded the configured budget limit. Approve to continue or abort.",
+    "diminishing_returns": "Repeated iterations produced the same actionable findings. Manual review is needed.",
+    "critical_disagreement": "Adjudicators could not reach consensus on a critical finding. Manual decision required.",
+    "lease_conflict": "Another worker holds the active lease for this run. Check for concurrent processes.",
+    "manual": "Run was held by operator request.",
+}
+
+
+def _print_hold_brief(
+    *,
+    run_id: str,
+    hold_type: str | None,
+    hold_reason: str | None,
+    hold_context: dict[str, object] | None,
+    database_path: Path,
+    artifacts_root: Path,
+    db_uri: str | None,
+    cwd: Path | None,
+    config_path: Path | None,
+) -> None:
+    """Print a structured Gate Brief summarising the hold and listing next steps."""
+    bar = "━" * 56
+    label = _HOLD_TYPE_LABELS.get(hold_type or "", (hold_type or "HELD").upper())
+    description = _HOLD_TYPE_DESCRIPTIONS.get(hold_type or "", hold_reason or "")
+
+    print(bar)
+    print(f"Gate: {label}")
+    print(f"Run:  {run_id}")
+    print()
+    print(description)
+    if hold_reason and hold_reason != description:
+        # Show the engine's exact reason if it adds context beyond the description.
+        print(f"Detail: {hold_reason}")
+
+    context = hold_context if isinstance(hold_context, dict) else {}
+
+    if hold_type == "plan_review":
+        review_paths = _plan_review_paths(
+            database_path=database_path,
+            artifacts_root=artifacts_root,
+            hold_context=context,
+            db_uri=db_uri,
+        )
+        if review_paths.get("plan"):
+            print()
+            print(f"Plan brief:  {review_paths['plan']}")
+        print()
+        print("Next steps:")
+        print(f"  approve:  {_approve_command(run_id=run_id, cwd=cwd, config_path=config_path)}")
+        print(f"  reject:   {_reject_command(run_id=run_id, cwd=cwd, config_path=config_path)} --reason 'needs changes'")
+        print(f"  resume:   {_resume_command(run_id=run_id, cwd=cwd, config_path=config_path)}")
+
+    elif hold_type in ("max_iterations", "budget_exceeded", "diminishing_returns"):
+        if hold_type == "max_iterations":
+            print(f"  iterations: {context.get('iteration')} / {context.get('max_iterations')}")
+        elif hold_type == "budget_exceeded":
+            print(f"  cost: ${context.get('total_cost_usd')} / limit ${context.get('budget_limit_usd')}")
+        print()
+        print("Next steps:")
+        print(f"  extend:   grind patch-policy {run_id} --max-iterations <N>  (or --budget-limit-usd <X>)")
+        print(f"  resume:   {_resume_command(run_id=run_id, cwd=cwd, config_path=config_path)}")
+        print(f"  abort:    grind abort {run_id}")
+        print(f"  findings: grind findings --run-id {run_id}")
+
+    else:
+        print()
+        print("Next steps:")
+        print(f"  details:  {_hold_reason_command(run_id=run_id, cwd=cwd, config_path=config_path)}")
+        print(f"  resume:   {_resume_command(run_id=run_id, cwd=cwd, config_path=config_path)}")
+        print(f"  abort:    grind abort {run_id}")
+        print(f"  findings: grind findings --run-id {run_id}")
+
+    print(bar)
+
+
+# Keep the old name as a thin shim so any test/external code that calls it still works.
 def _print_hold_guidance(
     *,
     run_id: str,
@@ -321,35 +414,53 @@ def _print_hold_guidance(
     cwd: Path | None,
     config_path: Path | None,
 ) -> None:
-    if hold_type:
-        print(f"hold: {hold_type}")
-    if hold_reason:
-        print(f"reason: {hold_reason}")
+    _print_hold_brief(
+        run_id=run_id,
+        hold_type=hold_type,
+        hold_reason=hold_reason,
+        hold_context=hold_context,
+        database_path=database_path,
+        artifacts_root=artifacts_root,
+        db_uri=db_uri,
+        cwd=cwd,
+        config_path=config_path,
+    )
 
-    context = hold_context if isinstance(hold_context, dict) else {}
-    if hold_type == "plan_review":
-        review_paths = _plan_review_paths(
-            database_path=database_path,
-            artifacts_root=artifacts_root,
-            hold_context=context,
-            db_uri=db_uri,
-        )
-        if review_paths.get("plan"):
-            print(f"review plan: {review_paths['plan']}")
-        print(f"approve: {_approve_command(run_id=run_id, cwd=cwd, config_path=config_path)}")
-        print(
-            "reject: "
-            + _reject_command(run_id=run_id, cwd=cwd, config_path=config_path)
-            + " --reason 'needs changes'"
-        )
-        print(
-            "resume after approval: "
-            + _resume_command(run_id=run_id, cwd=cwd, config_path=config_path)
-        )
-        return
 
-    if hold_type or hold_reason:
-        print(f"details: {_hold_reason_command(run_id=run_id, cwd=cwd, config_path=config_path)}")
+def _background_log_path(cwd: Path, run_id: str) -> Path:
+    return cwd / ".grind" / "state" / "logs" / f"{run_id}.log"
+
+
+def _spawn_background_run(
+    *,
+    argv: list[str],
+    cwd: Path,
+    run_id: str,
+    log_path: Path,
+) -> int:
+    """Spawn the grind command as a detached background process.
+
+    Returns the child PID.
+    """
+    import subprocess
+
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_file = open(log_path, "w", encoding="utf-8")  # noqa: WPS515 — stays open in child
+    try:
+        proc = subprocess.Popen(
+            argv,
+            cwd=cwd,
+            stdout=log_file,
+            stderr=log_file,
+            start_new_session=True,
+            env={**os.environ, "GRIND_BACKGROUND": "1"},
+        )
+    except OSError as exc:
+        log_file.close()
+        raise RuntimeError(f"failed to spawn background process: {exc}") from exc
+    # The log file is owned by the child from here; close our handle.
+    log_file.close()
+    return proc.pid
 
 
 def _terminal_run_ids_to_prune(*, database_path: Path, db_uri: str | None, keep_last: int) -> list[str]:
@@ -695,6 +806,18 @@ def _verify_self_host(*, cwd: Path, config_path: Path, strict: bool, smoke: bool
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="grind")
+    parser.add_argument(
+        "--log-level",
+        default="WARNING",
+        choices=["DEBUG", "INFO", "WARNING", "ERROR"],
+        help="Logging level for engine activity written to stderr (default: WARNING).",
+    )
+    parser.add_argument(
+        "--log-file",
+        type=Path,
+        default=None,
+        help="Write structured logs to this file in addition to stderr.",
+    )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     init = subparsers.add_parser("init")
@@ -707,6 +830,7 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--cwd", type=Path)
     run.add_argument("--config", dest="config_path", type=Path)
     run.add_argument("--policy-pack", dest="policy_pack_path", type=Path)
+    run.add_argument("--background", action="store_true", help="Run in background; return immediately with run_id.")
     run.add_argument("--json", action="store_true")
 
     resume = subparsers.add_parser("resume")
@@ -715,6 +839,7 @@ def build_parser() -> argparse.ArgumentParser:
     resume.add_argument("--config", dest="config_path", type=Path)
     resume.add_argument("--checkpoint-id")
     resume.add_argument("--restore-checkpoint", action="store_true")
+    resume.add_argument("--background", action="store_true", help="Resume in background; return immediately.")
     resume.add_argument("--json", action="store_true")
 
     approve = subparsers.add_parser("approve")
@@ -810,6 +935,11 @@ def build_parser() -> argparse.ArgumentParser:
     prune.add_argument("--dry-run", action="store_true")
     prune.add_argument("--json", action="store_true")
 
+    logs = subparsers.add_parser("logs")
+    logs.add_argument("run_id", nargs="?", help="Run ID to show logs for; omit to list available log files.")
+    logs.add_argument("--tail", type=int, default=None, help="Show last N lines only.")
+    logs.add_argument("--cwd", type=Path)
+
     verify_backend = subparsers.add_parser("verify-backend")
     verify_backend.add_argument(
         "--backend",
@@ -855,6 +985,12 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
+    from grind.logging_config import configure_logging
+    configure_logging(
+        level=getattr(args, "log_level", "WARNING"),
+        log_file=getattr(args, "log_file", None),
+    )
+
     if args.command == "init":
         cwd = args.cwd or Path.cwd()
         try:
@@ -874,7 +1010,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
-    if args.command in {"run", "resume", "approve", "reject", "abort", "hold-reason", "patch-policy", "restore-checkpoint", "status", "findings", "inspect", "report", "retrieval-index", "retrieval-search", "prune"}:
+    if args.command in {"run", "resume", "approve", "reject", "abort", "hold-reason", "patch-policy", "restore-checkpoint", "status", "findings", "inspect", "report", "retrieval-index", "retrieval-search", "prune", "logs"}:
         cwd = args.cwd or Path.cwd()
         config_path = args.config_path or default_engine_config_path(cwd)
         config = load_engine_config(config_path)
@@ -900,7 +1036,37 @@ def main(argv: list[str] | None = None) -> int:
             objective = args.objective
             source_kind = TaskSourceKind.INLINE
 
-        outcome = orchestrator.run(objective=objective, source_kind=source_kind)
+        # --background: pre-generate run_id, spawn detached subprocess, return immediately.
+        if getattr(args, "background", False):
+            from grind.engine.orchestrator import generate_run_id
+            run_id = generate_run_id()
+            log_path = _background_log_path(cwd, run_id)
+            # Re-assemble argv without --background, passing the pre-generated ID via env.
+            child_argv = [sys.argv[0]] + [a for a in (argv or sys.argv[1:]) if a != "--background"]
+            env_override = {**os.environ, "GRIND_PRESET_RUN_ID": run_id}
+            import subprocess
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(log_path, "w", encoding="utf-8") as log_file:
+                subprocess.Popen(
+                    child_argv,
+                    cwd=cwd,
+                    stdout=log_file,
+                    stderr=log_file,
+                    start_new_session=True,
+                    env=env_override,
+                )
+            if args.json:
+                print(json.dumps({"run_id": run_id, "background": True, "log": str(log_path)}, indent=2))
+            else:
+                print(f"background run started")
+                print(f"run_id:  {run_id}")
+                print(f"log:     {log_path}")
+                print(f"status:  grind status --run-id {run_id}")
+                print(f"follow:  tail -f {log_path}")
+            return 0
+
+        preset_run_id = os.environ.get("GRIND_PRESET_RUN_ID") or None
+        outcome = orchestrator.run(objective=objective, source_kind=source_kind, run_id=preset_run_id)
 
         payload = {
             "run_id": outcome.run_id,
@@ -930,7 +1096,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(f"run_id: {outcome.run_id}")
             print(f"status: {outcome.final_state.value}")
-            _print_hold_guidance(
+            _print_hold_brief(
                 run_id=outcome.run_id,
                 hold_type=outcome.hold_type,
                 hold_reason=outcome.hold_reason,
@@ -944,6 +1110,29 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "resume":
+        if getattr(args, "background", False):
+            log_path = _background_log_path(cwd, args.run_id)
+            child_argv = [sys.argv[0]] + [a for a in (argv or sys.argv[1:]) if a != "--background"]
+            import subprocess
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(log_path, "a", encoding="utf-8") as log_file:
+                subprocess.Popen(
+                    child_argv,
+                    cwd=cwd,
+                    stdout=log_file,
+                    stderr=log_file,
+                    start_new_session=True,
+                )
+            if args.json:
+                print(json.dumps({"run_id": args.run_id, "background": True, "log": str(log_path)}, indent=2))
+            else:
+                print(f"background resume started")
+                print(f"run_id:  {args.run_id}")
+                print(f"log:     {log_path}")
+                print(f"status:  grind status --run-id {args.run_id}")
+                print(f"follow:  tail -f {log_path}")
+            return 0
+
         try:
             outcome = orchestrator.resume(
                 run_id=args.run_id,
@@ -984,7 +1173,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"status: {outcome.final_state.value}")
             if outcome.restored_checkpoint_id:
                 print(f"restored_checkpoint_id: {outcome.restored_checkpoint_id}")
-            _print_hold_guidance(
+            _print_hold_brief(
                 run_id=outcome.run_id,
                 hold_type=outcome.hold_type,
                 hold_reason=outcome.hold_reason,
@@ -1126,11 +1315,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.json:
             print(json.dumps(payload, indent=2))
         else:
-            print(f"run_id: {payload['run_id']}")
-            print(f"status: {payload['state']}")
-            if payload.get("operator_status") is not None:
-                print(f"operator_status: {payload['operator_status']}")
-            _print_hold_guidance(
+            _print_hold_brief(
                 run_id=payload["run_id"],
                 hold_type=payload.get("hold_type"),
                 hold_reason=payload.get("hold_reason"),
@@ -1310,6 +1495,32 @@ def main(argv: list[str] | None = None) -> int:
             print(f"orphan_files_deleted: {payload['orphan_files_deleted']}")
             print(f"orphan_bytes_deleted: {payload['orphan_bytes_deleted']}")
             print(f"directories_removed: {payload['directories_removed']}")
+        return 0
+
+    if args.command == "logs":
+        logs_cwd = getattr(args, "cwd", None) or Path.cwd()
+        logs_dir = logs_cwd / ".grind" / "state" / "logs"
+        if args.run_id:
+            log_path = logs_dir / f"{args.run_id}.log"
+            if not log_path.exists():
+                print(f"no log file found for run {args.run_id!r}", file=sys.stderr)
+                return 2
+            lines = log_path.read_text(encoding="utf-8").splitlines()
+            if args.tail is not None:
+                lines = lines[-args.tail:]
+            print("\n".join(lines))
+        else:
+            if not logs_dir.exists():
+                print("no background logs found (no .grind/state/logs/ directory)")
+                return 0
+            log_files = sorted(logs_dir.glob("*.log"), key=lambda p: p.stat().st_mtime, reverse=True)
+            if not log_files:
+                print("no background logs found")
+            else:
+                for log_file in log_files:
+                    run_id = log_file.stem
+                    size_kb = log_file.stat().st_size // 1024
+                    print(f"{run_id}  {size_kb}KB  {log_file}")
         return 0
 
     if args.command == "verify-self-host":

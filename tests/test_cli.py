@@ -233,13 +233,12 @@ def test_run_plain_text_surfaces_plan_review_guidance(tmp_path: Path, monkeypatc
 
     assert exit_code == 0
     assert "status: awaiting_operator" in captured.out
-    assert "hold: plan_review" in captured.out
-    assert "reason: awaiting operator review of planner output" in captured.out
-    assert "review plan: " in captured.out
+    assert "Gate: PLAN REVIEW" in captured.out
+    assert "Plan brief:" in captured.out
     assert ".grind/artifacts/" in captured.out
-    assert "approve: grind approve" in captured.out
-    assert "reject: grind reject" in captured.out
-    assert "resume after approval: grind resume" in captured.out
+    assert "approve:" in captured.out
+    assert "reject:" in captured.out
+    assert "resume:" in captured.out
 
 
 def test_run_json_includes_plan_review_hold_context(tmp_path: Path, monkeypatch, capsys) -> None:
@@ -1380,15 +1379,13 @@ def test_hold_reason_plain_text_surfaces_review_paths(tmp_path: Path, monkeypatc
     captured = capsys.readouterr()
 
     assert hold_reason_exit == 0
-    assert "run_id: " in captured.out
-    assert "status: awaiting_operator" in captured.out
-    assert "hold: plan_review" in captured.out
-    assert "reason: awaiting operator review of planner output" in captured.out
-    assert "review plan: " in captured.out
+    assert "Gate: PLAN REVIEW" in captured.out
+    assert "Run: " in captured.out
+    assert "Plan brief:" in captured.out
     assert ".grind/artifacts/" in captured.out
-    assert "approve: grind approve" in captured.out
-    assert "reject: grind reject" in captured.out
-    assert "resume after approval: grind resume" in captured.out
+    assert "approve:" in captured.out
+    assert "reject:" in captured.out
+    assert "resume:" in captured.out
 
 
 def test_reject_replans_and_returns_to_plan_review_hold(tmp_path: Path, monkeypatch, capsys) -> None:

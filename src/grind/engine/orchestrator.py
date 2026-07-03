@@ -6,12 +6,15 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
 import json
+import logging
 import os
 from pathlib import Path
 import secrets
 import socket
 
 from pydantic import BaseModel, Field
+
+_logger = logging.getLogger(__name__)
 
 from grind.artifacts import LocalArtifactStore
 from grind.config import ModelProfileConfig, default_engine_config_path, load_engine_config
@@ -499,9 +502,10 @@ class MinimalOrchestrator:
             [],
         )
 
-    def run(self, *, objective: str, source_kind: TaskSourceKind) -> RunOutcome:
+    def run(self, *, objective: str, source_kind: TaskSourceKind, run_id: str | None = None) -> RunOutcome:
         planner = self._required_model("planner")
-        run_id = generate_run_id()
+        run_id = run_id or generate_run_id()
+        _logger.info("run  id=%s  objective=%r", run_id, objective[:120])
         task_id = _prefixed_id("task")
         planning_stage_id = _prefixed_id("stage")
         checkpoint_id = _prefixed_id("checkpoint")
@@ -864,6 +868,7 @@ class MinimalOrchestrator:
                     while True:
                         store.runs.set_iteration_count(run_id, iteration_count=iteration)
                         run = self._resolve_run(store, run_id)
+                        _logger.info("resume  run=%s  iteration=%d  max=%s", run_id, iteration, run.max_iterations)
                         cycle_status, validation_stage_id, actionable_findings = self._run_validation_review_cycle(
                             store=store,
                             run=run,
@@ -1600,7 +1605,12 @@ class MinimalOrchestrator:
         store.stages.create(stage)
 
         try:
+            _logger.info(
+                "invoke  run=%s  stage=doing  iteration=%d  provider=%s  model=%s",
+                run.run_id, iteration, implementer.provider, implementer.model,
+            )
             result = invoke_text_prompt(implementer, prompt=prompt, cwd=self.cwd, timeout_seconds=implementer.timeout_seconds)
+            _logger.info("invoke  done  stage=doing  run=%s  iteration=%d", run.run_id, iteration)
             self._record_model_call(
                 store=store,
                 run_id=run.run_id,
@@ -1635,8 +1645,10 @@ class MinimalOrchestrator:
                 output_artifact_id=output_artifact.artifact_id,
                 summary=f"Implementer reported {len(payload.touched_files)} touched files.",
             )
+            _logger.debug("do_stage  touched=%d  run=%s", len(payload.touched_files), run.run_id)
             return payload
         except Exception as error:
+            _logger.warning("do_stage  failed  run=%s  error=%s", run.run_id, error)
             if isinstance(error, ModelInvocationError) and error.result is not None:
                 self._record_model_call(
                     store=store,
@@ -2032,6 +2044,7 @@ class MinimalOrchestrator:
                     command=rendered_command,
                     reason=f"blocked risky validation command: {rendered_command}",
                 )
+            _logger.info("validation  run=%s  iteration=%d  cmd=%r", run.run_id, iteration, command_spec.command)
             results = run_validation_commands(
                 self.cwd,
                 [command_spec.argv],
@@ -2299,7 +2312,12 @@ class MinimalOrchestrator:
         store.stages.create(stage)
 
         try:
+            _logger.info(
+                "invoke  run=%s  stage=checking  iteration=%d  provider=%s  model=%s",
+                run.run_id, iteration, checker.provider, checker.model,
+            )
             result = invoke_text_prompt(checker, prompt=prompt, cwd=self.cwd, timeout_seconds=checker.timeout_seconds)
+            _logger.info("invoke  done  stage=checking  run=%s  iteration=%d", run.run_id, iteration)
             self._record_model_call(
                 store=store,
                 run_id=run.run_id,
@@ -2455,7 +2473,12 @@ class MinimalOrchestrator:
         store.stages.create(stage)
 
         try:
+            _logger.info(
+                "invoke  run=%s  stage=adjudicating  iteration=%d  provider=%s  model=%s",
+                run.run_id, iteration, adjudicator.provider, adjudicator.model,
+            )
             result = invoke_text_prompt(adjudicator, prompt=prompt, cwd=self.cwd, timeout_seconds=adjudicator.timeout_seconds)
+            _logger.info("invoke  done  stage=adjudicating  run=%s  iteration=%d", run.run_id, iteration)
             self._record_model_call(
                 store=store,
                 run_id=run.run_id,
@@ -2532,7 +2555,15 @@ class MinimalOrchestrator:
         evidence_verification: EvidenceVerificationReport,
         evidence_verification_artifact_id: str,
     ) -> AdjudicationStageResult:
+        # NOTE: All panel members use the same adjudicator model profile; this is
+        # statistical sampling of one model, not true multi-model consensus.  The
+        # critical_disagreement hold path is fully wired and will trigger when the
+        # same model returns inconsistent dispositions across invocations.
         adjudicator = self._required_model("adjudicator")
+        _logger.info(
+            "consensus_adjudication  run=%s  iteration=%d  members=%d  note=single-model-panel",
+            run.run_id, iteration, len(self.config.adjudication.consensus_member_labels),
+        )
         stage_id = _prefixed_id("stage")
         panel_id = _prefixed_id("panel")
         stage = Stage(
@@ -3332,6 +3363,13 @@ class MinimalOrchestrator:
         hold_type: HoldType | None = None,
         hold_context: dict[str, object] | None = None,
     ) -> None:
+        _logger.info(
+            "transition  run=%s  %s → %s  (%s)",
+            run_id,
+            from_state.value,
+            to_state.value,
+            reason,
+        )
         transition = TransitionRecord(
             transition_id=_prefixed_id("transition"),
             run_id=run_id,
