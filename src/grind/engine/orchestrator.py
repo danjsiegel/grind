@@ -374,6 +374,14 @@ class MinimalOrchestrator:
         self.quack_token: str | None = None
         if self.db_uri and self.db_uri.startswith("quack:") and is_local_quack_uri(self.db_uri):
             self.quack_token = ensure_local_quack_server(self.database_path, self.db_uri)
+        if self.db_uri and self.db_uri.startswith("quack:"):
+            _logger.warning(
+                "Quack distributed mode enabled (uri=%s). "
+                "FK-bearing schema ATTACH has known failures in current builds (verified 2026-06). "
+                "Multi-worker operation is not stable. "
+                "Use state.require_quack: false for reliable single-worker operation.",
+                self.db_uri,
+            )
         self.artifacts_root = self.config.artifacts_root(cwd)
         self.worker_id = f"worker_{socket.gethostname()}_{os.getpid()}_{secrets.token_hex(4)}"
         self.lease_heartbeat_interval_seconds = 1.0
@@ -1170,6 +1178,172 @@ class MinimalOrchestrator:
                 }
                 for finding in findings
             ]
+
+    def debrief(self, *, run_id: str | None = None) -> dict[str, object]:
+        """Synthesize a session debrief and write it to .grind/sessions/.
+
+        The debrief is a markdown file capturing what happened, what was
+        decided, and what remains open.  It is also enqueued for retrieval
+        indexing so future runs can query prior session context.
+        """
+        with self._open_store() as store:
+            run = self._resolve_run(store, run_id)
+            findings = store.findings.list_by_run(run.run_id)
+            dispositions = store.dispositions.list_by_run(run.run_id)
+            operator_actions = store.operator_actions.list_by_run(run.run_id)
+            model_calls = store.model_calls.list_by_run(run.run_id)
+            stages = store.stages.list_by_run(run.run_id)
+            validations = store.validations.list_by_run(run.run_id)
+
+        # --- Cost breakdown ---
+        cost_by_role: dict[str, dict[str, object]] = defaultdict(
+            lambda: {"count": 0, "input_tokens": 0, "output_tokens": 0, "cost": Decimal("0")}
+        )
+        for call in model_calls:
+            entry = cost_by_role[call.model_role.value]
+            entry["count"] += 1
+            entry["input_tokens"] += call.input_tokens or 0
+            entry["output_tokens"] += call.output_tokens or 0
+            entry["cost"] += call.estimated_cost_usd or Decimal("0")
+
+        # --- Disposition lookup ---
+        disposition_by_stable_id: dict[str, str] = {}
+        for disp in dispositions:
+            disposition_by_stable_id[disp.stable_id] = disp.decision.value
+
+        # --- Stage sequence ---
+        stage_names = [s.stage_name for s in stages]
+
+        # --- Open findings ---
+        open_findings = [f for f in findings if f.status == FindingStatus.OPEN]
+        fixed_count = sum(1 for f in findings if f.status.value == "fixed")
+
+        # --- Validation summary ---
+        passed_v = sum(1 for v in validations if v.status == "passed")
+        failed_v = sum(1 for v in validations if v.status != "passed")
+
+        date_str = _utc_now().strftime("%Y-%m-%d")
+
+        # --- Render markdown ---
+        lines: list[str] = [
+            f"# Session Debrief — {date_str}",
+            "",
+            f"**Run:** `{run.run_id}`  ",
+            f"**Repository:** {run.repo_path}  ",
+            f"**Outcome:** {run.state.value}  ",
+            f"**Iterations completed:** {run.iteration_count}  ",
+            f"**Total estimated cost:** ${run.total_cost_usd}  ",
+            "",
+            "## Objective",
+            "",
+            run.requested_objective.strip(),
+            "",
+            "## Stage sequence",
+            "",
+            " → ".join(stage_names) if stage_names else "_(none recorded)_",
+            "",
+            "## Findings",
+            "",
+        ]
+
+        if findings:
+            lines += [
+                "| Severity | Category | Title | Disposition |",
+                "|---|---|---|---|",
+            ]
+            for finding in findings:
+                disp = disposition_by_stable_id.get(finding.stable_id, "—")
+                lines.append(
+                    f"| {finding.severity.value} | {finding.category.value} | {finding.title} | {disp} |"
+                )
+            lines += [
+                "",
+                f"**Summary:** {len(findings)} findings · {fixed_count} fixed · {len(open_findings)} open",
+            ]
+        else:
+            lines.append("No findings recorded for this run.")
+
+        lines += [
+            "",
+            "## Validation",
+            "",
+            f"Commands run: {len(validations)} · Passed: {passed_v} · Failed: {failed_v}",
+            "",
+            "## Cost breakdown",
+            "",
+            "| Role | Calls | Input tokens | Output tokens | Cost |",
+            "|---|---|---|---|---|",
+        ]
+        for role, entry in sorted(cost_by_role.items()):
+            lines.append(
+                f"| {role} | {entry['count']} | {entry['input_tokens']:,} | {entry['output_tokens']:,} | ${entry['cost']:.4f} |"
+            )
+
+        lines += [
+            "",
+            "## Operator decisions",
+            "",
+        ]
+        if operator_actions:
+            for action in operator_actions:
+                note = f" — {action.note}" if action.note else ""
+                lines.append(f"- **{action.action_type.value}**{note}")
+        else:
+            lines.append("_(no operator actions recorded)_")
+
+        if open_findings:
+            lines += [
+                "",
+                "## Open items at session end",
+                "",
+            ]
+            for finding in open_findings:
+                lines.append(f"- [{finding.severity.value}] **{finding.title}** — {finding.exact_fix_action}")
+
+        lines += [
+            "",
+            "## Friction notes",
+            "",
+            "*(Add observations here before starting the next session. "
+            "What was ambiguous? What held things up? What should the next run know?)*",
+            "",
+        ]
+
+        markdown = "\n".join(lines)
+
+        sessions_dir = self.cwd / ".grind" / "sessions"
+        sessions_dir.mkdir(parents=True, exist_ok=True)
+        session_file = sessions_dir / f"{date_str}_{run.run_id}.md"
+        session_file.write_text(markdown, encoding="utf-8")
+        _logger.info("debrief  run=%s  written=%s", run.run_id, session_file)
+
+        if self.retrieval_service is not None:
+            try:
+                artifact_id = _prefixed_id("artifact")
+                artifact = self.artifact_store.write_text(
+                    run_id=run.run_id,
+                    artifact_id=artifact_id,
+                    artifact_type="session_debrief",
+                    content=markdown,
+                    suffix=".md",
+                    metadata={"stage_name": "debrief", "session_date": date_str},
+                )
+                with self._open_store() as store:
+                    store.artifacts.create(artifact)
+                self._sync_retrieval_for_run(run.run_id)
+            except Exception as exc:
+                _logger.warning("debrief  retrieval_index_skipped  run=%s  reason=%s", run.run_id, exc)
+
+        return {
+            "run_id": run.run_id,
+            "session_file": str(session_file),
+            "state": run.state.value,
+            "finding_count": len(findings),
+            "open_finding_count": len(open_findings),
+            "fixed_count": fixed_count,
+            "total_cost_usd": str(run.total_cost_usd),
+            "date": date_str,
+        }
 
     def approve(
         self,
@@ -2127,6 +2301,15 @@ class MinimalOrchestrator:
         observed_delta: dict[str, object],
         validation_results: list[ValidationExecutionResult],
     ) -> SemanticAuditStageResult:
+        # NOTE on invariant enforcement (v0.2 placeholder):
+        # The DifferenceSurface carries an `invariant_delta` field and the
+        # SemanticAuditResponsePayload includes `invariant_violations` and
+        # `unsupported_checks`.  The invariant_contracts DB table exists.
+        # NONE of this is enforced at runtime yet; invariant checking is listed
+        # under `unsupported_checks` in every audit report.  Do not add
+        # invariant contract registration or enforcement logic here without
+        # first adding the loader, the invariant query, and aligning the
+        # DifferenceSurface builder.  Track as v0.2.
         stage_id = _prefixed_id("stage")
         surface_artifact_id = _prefixed_id("artifact")
         report_artifact_id = _prefixed_id("artifact")
@@ -2274,9 +2457,16 @@ class MinimalOrchestrator:
         prompt_artifact_id = _prefixed_id("artifact")
         response_artifact_id = _prefixed_id("artifact")
         output_artifact_id = _prefixed_id("artifact")
+        # fresh_context: strip implementer claims from the surface before the
+        # checker sees it so it reviews the raw authoritative delta only —
+        # equivalent to Spacedock's `fresh: true` validation stage.
+        checker_surface = semantic_audit.surface
+        if self.config.checker.fresh_context:
+            _logger.info("checker  fresh_context=True  stripping observed_delta  run=%s", run.run_id)
+            checker_surface = checker_surface.model_copy(update={"observed_delta": {}})
         prompt = self._checker_prompt(
             objective=task.raw_input,
-            difference_surface=semantic_audit.surface,
+            difference_surface=checker_surface,
             semantic_audit=semantic_audit.report,
         )
         prompt_artifact = self.artifact_store.write_text(

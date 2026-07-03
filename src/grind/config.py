@@ -61,6 +61,15 @@ class ExecutionConfig(BaseModel):
     budget_limit_usd: Decimal | None = None
 
 
+class CheckerConfig(BaseModel):
+    # When fresh_context is True the checker prompt strips implementer-reported
+    # touches and claims from the difference surface before invocation.  The
+    # checker then discovers what changed purely from the authoritative
+    # filesystem delta — no hints from the maker.  Equivalent to Spacedock's
+    # `fresh: true` validation stage.  Defaults to False for backward compat.
+    fresh_context: bool = False
+
+
 class AdjudicationConfig(BaseModel):
     require_model_review_on_semantic_hard_fail: bool = False
     # consensus_enabled activates multi-vote adjudication for high-severity or
@@ -107,6 +116,7 @@ class EngineConfig(BaseModel):
     retention: RetentionConfig = Field(default_factory=RetentionConfig)
     validation: ValidationConfig = Field(default_factory=ValidationConfig)
     execution: ExecutionConfig = Field(default_factory=ExecutionConfig)
+    checker: CheckerConfig = Field(default_factory=CheckerConfig)
     adjudication: AdjudicationConfig = Field(default_factory=AdjudicationConfig)
     models: dict[str, ModelProfileConfig] = Field(default_factory=default_model_profiles)
 
@@ -221,6 +231,12 @@ def render_default_engine_config() -> str:
             - security_auditor
             - senior_architect
             - testing_specialist
+
+        checker:
+          # fresh_context: true strips implementer claims from the checker surface
+          # so the checker reviews only the authoritative filesystem delta, not
+          # what the implementer said it touched (adversarial review mode).
+          fresh_context: false
 
         models:
           planner:

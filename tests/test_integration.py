@@ -224,3 +224,77 @@ def test_orchestrator_pins_local_quack_token_for_store_opens(tmp_path: Path, mon
 
     assert captured_bootstrap_tokens == ["pinned-token"]
     assert captured_open_tokens == ["pinned-token"]
+
+
+def test_quack_live_server_shared_state_e2e(tmp_path: Path) -> None:
+    """Spec §7.1 acceptance: runs created by one client are visible from another.
+
+    Spins up a real local Quack server, inserts a run via one QuackConnection,
+    and reads it back via an independent second QuackConnection.  Exercises:
+    - Server startup and token issuance
+    - INSERT / SELECT / UPDATE routing through quack_query()
+    - Worker registration (fleet substrate)
+    - Shared canonical state visible across client connections
+    """
+    from grind.state.quack import ensure_local_quack_server, quack_connect
+
+    db_path = tmp_path / ".grind" / "state" / "grind.duckdb"
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    uri = "quack:localhost:19601"
+
+    token = ensure_local_quack_server(db_path, uri)
+    assert token, "server must return an auth token"
+
+    conn1 = quack_connect(uri, token)
+    try:
+        # Initial state is empty
+        count = conn1.execute("SELECT count(*) FROM runs").fetchone()[0]
+        assert count == 0
+
+        # INSERT a run
+        conn1.execute(
+            """INSERT INTO runs (
+                run_id, repo_path, policy_pack_path, policy_schema_ver,
+                created_at, updated_at, state, requested_objective, operator_status,
+                iteration_count, max_iterations, total_cost_usd
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            [
+                "run_live_e2e_001", "/repo", "/policy", "1",
+                "2026-07-02 00:00:00", "2026-07-02 00:00:00",
+                "created", "spec acceptance smoke test", "none",
+                0, 3, 0.0,
+            ],
+        )
+
+        # Read it back on the same connection
+        row = conn1.execute(
+            "SELECT run_id, state FROM runs WHERE run_id = ?", ["run_live_e2e_001"]
+        ).fetchone()
+        assert row is not None
+        assert row[0] == "run_live_e2e_001"
+        assert row[1] == "created"
+
+        # Update state
+        conn1.execute(
+            "UPDATE runs SET state = ? WHERE run_id = ?", ["planning", "run_live_e2e_001"]
+        )
+
+        # Register a worker (fleet substrate)
+        conn1.execute(
+            "INSERT INTO workers (worker_id, hostname, pid, registered_at, last_seen_at) VALUES (?, ?, ?, ?, ?)",
+            ["worker_live_01", "localhost", 99999, "2026-07-02 00:00:00", "2026-07-02 00:00:00"],
+        )
+        worker_rows = conn1.execute("SELECT worker_id FROM workers").fetchall()
+        assert len(worker_rows) == 1
+
+        # Second client sees the same shared state — key fleet acceptance criterion
+        conn2 = quack_connect(uri, token)
+        try:
+            shared_rows = conn2.execute("SELECT run_id, state FROM runs").fetchall()
+            assert len(shared_rows) == 1
+            assert shared_rows[0][0] == "run_live_e2e_001"
+            assert shared_rows[0][1] == "planning"  # update from conn1 is visible
+        finally:
+            conn2.close()
+    finally:
+        conn1.close()

@@ -54,3 +54,16 @@ def test_load_engine_config_defaults_when_file_missing(tmp_path: Path) -> None:
 
     assert config.models["planner"].provider == "github_cli"
     assert config.validation.timeout_seconds == 120
+
+
+def test_checker_config_defaults_to_non_fresh_context(tmp_path: Path) -> None:
+    config_path = init_engine_workspace(tmp_path)
+    config = load_engine_config(config_path)
+
+    assert config.checker.fresh_context is False
+
+
+def test_checker_config_defaults_without_engine_yaml(tmp_path: Path) -> None:
+    config = load_engine_config(tmp_path / ".grind" / "engine.yaml")
+
+    assert config.checker.fresh_context is False

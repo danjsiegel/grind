@@ -940,6 +940,12 @@ def build_parser() -> argparse.ArgumentParser:
     logs.add_argument("--tail", type=int, default=None, help="Show last N lines only.")
     logs.add_argument("--cwd", type=Path)
 
+    debrief = subparsers.add_parser("debrief")
+    debrief.add_argument("--run-id")
+    debrief.add_argument("--cwd", type=Path)
+    debrief.add_argument("--config", dest="config_path", type=Path)
+    debrief.add_argument("--json", action="store_true")
+
     verify_backend = subparsers.add_parser("verify-backend")
     verify_backend.add_argument(
         "--backend",
@@ -1010,7 +1016,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
-    if args.command in {"run", "resume", "approve", "reject", "abort", "hold-reason", "patch-policy", "restore-checkpoint", "status", "findings", "inspect", "report", "retrieval-index", "retrieval-search", "prune", "logs"}:
+    if args.command in {"run", "resume", "approve", "reject", "abort", "hold-reason", "patch-policy", "restore-checkpoint", "status", "findings", "inspect", "report", "retrieval-index", "retrieval-search", "prune", "logs", "debrief"}:
         cwd = args.cwd or Path.cwd()
         config_path = args.config_path or default_engine_config_path(cwd)
         config = load_engine_config(config_path)
@@ -1521,6 +1527,23 @@ def main(argv: list[str] | None = None) -> int:
                     run_id = log_file.stem
                     size_kb = log_file.stat().st_size // 1024
                     print(f"{run_id}  {size_kb}KB  {log_file}")
+        return 0
+
+    if args.command == "debrief":
+        try:
+            payload = orchestrator.debrief(run_id=args.run_id)
+        except ValueError as error:
+            print(str(error), file=sys.stderr)
+            return 2
+
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print(f"session_file: {payload['session_file']}")
+            print(f"run_id: {payload['run_id']}")
+            print(f"outcome: {payload['state']}")
+            print(f"findings: {payload['finding_count']} total · {payload['fixed_count']} fixed · {payload['open_finding_count']} open")
+            print(f"cost: ${payload['total_cost_usd']}")
         return 0
 
     if args.command == "verify-self-host":

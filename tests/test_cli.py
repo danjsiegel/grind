@@ -973,6 +973,73 @@ def test_retrieval_search_uses_hybrid_local_fallback_without_model(tmp_path: Pat
     assert "rollout review notes" in search_payload["results"][0]["chunk_text"].lower()
 
 
+def test_debrief_writes_session_markdown_and_returns_metadata(tmp_path: Path, monkeypatch, capsys) -> None:
+    main(["init", "--cwd", str(tmp_path)])
+    capsys.readouterr()
+
+    monkeypatch.setattr(
+        "grind.engine.orchestrator.invoke_text_prompt",
+        lambda profile, *, prompt, cwd, timeout_seconds=300: _model_response_for_prompt(prompt),
+    )
+
+    run_exit = main(["run", "ship it", "--cwd", str(tmp_path), "--json"])
+    run_payload = json.loads(capsys.readouterr().out)
+    assert run_exit == 0
+
+    debrief_exit = main([
+        "debrief",
+        "--run-id",
+        run_payload["run_id"],
+        "--cwd",
+        str(tmp_path),
+        "--json",
+    ])
+    payload = json.loads(capsys.readouterr().out)
+
+    assert debrief_exit == 0
+    assert payload["run_id"] == run_payload["run_id"]
+    assert "session_file" in payload
+    assert payload["state"] == "awaiting_operator"
+    assert payload["finding_count"] == 0
+
+    session_file = Path(payload["session_file"])
+    assert session_file.exists()
+    content = session_file.read_text(encoding="utf-8")
+    assert "# Session Debrief" in content
+    assert run_payload["run_id"] in content
+    assert "ship it" in content
+    assert "## Findings" in content
+    assert "## Operator decisions" in content
+
+
+def test_debrief_plain_text_output_shows_summary(tmp_path: Path, monkeypatch, capsys) -> None:
+    main(["init", "--cwd", str(tmp_path)])
+    capsys.readouterr()
+
+    monkeypatch.setattr(
+        "grind.engine.orchestrator.invoke_text_prompt",
+        lambda profile, *, prompt, cwd, timeout_seconds=300: _model_response_for_prompt(prompt),
+    )
+
+    run_exit = main(["run", "ship it", "--cwd", str(tmp_path), "--json"])
+    run_payload = json.loads(capsys.readouterr().out)
+    assert run_exit == 0
+
+    debrief_exit = main([
+        "debrief",
+        "--run-id",
+        run_payload["run_id"],
+        "--cwd",
+        str(tmp_path),
+    ])
+    captured = capsys.readouterr()
+
+    assert debrief_exit == 0
+    assert "session_file:" in captured.out
+    assert "run_id:" in captured.out
+    assert "findings:" in captured.out
+
+
 def test_retrieval_search_falls_back_to_lexical_when_collection_embeddings_are_incompatible(
     tmp_path: Path,
     monkeypatch,
