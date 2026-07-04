@@ -1286,6 +1286,7 @@ def build_parser() -> argparse.ArgumentParser:
     approve.add_argument("--reason")
     approve.add_argument("--max-iterations", type=int)
     approve.add_argument("--budget-limit-usd", type=Decimal)
+    approve.add_argument("--resume", action="store_true", help="Immediately resume after approving (skips the separate grind resume call).")
     approve.add_argument("--cwd", type=Path)
     approve.add_argument("--config", dest="config_path", type=Path)
     approve.add_argument("--json", action="store_true")
@@ -1765,6 +1766,36 @@ def main(argv: list[str] | None = None) -> int:
         else:
             for key, value in payload.items():
                 print(f"{key}: {value}")
+
+        if getattr(args, "resume", False):
+            try:
+                resume_outcome = orchestrator.resume(run_id=args.run_id)
+            except ValueError as error:
+                print(str(error), file=sys.stderr)
+                return 2
+            if args.json:
+                resume_payload = {
+                    "run_id": resume_outcome.run_id,
+                    "final_state": resume_outcome.final_state.value,
+                    "hold_type": resume_outcome.hold_type,
+                    "hold_reason": resume_outcome.hold_reason,
+                }
+                print(json.dumps(resume_payload, indent=2))
+            else:
+                print(f"run_id: {resume_outcome.run_id}")
+                print(f"status: {resume_outcome.final_state.value}")
+                _print_hold_brief(
+                    run_id=resume_outcome.run_id,
+                    hold_type=resume_outcome.hold_type,
+                    hold_reason=resume_outcome.hold_reason,
+                    hold_context=resume_outcome.hold_context,
+                    database_path=config.state_path(cwd),
+                    artifacts_root=config.artifacts_root(cwd),
+                    db_uri=config.state_db_uri(),
+                    cwd=args.cwd,
+                    config_path=args.config_path,
+                )
+
         return 0
 
     if args.command == "reject":
