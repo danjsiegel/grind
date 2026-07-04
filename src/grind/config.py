@@ -48,6 +48,10 @@ class RetentionConfig(BaseModel):
     export_root: str = ".grind/archive"
     keep_artifacts_days: int | None = None
     keep_last_terminal_runs: int | None = Field(default=None, ge=0)
+    delete_artifacts_on_completion: bool = False
+    prune_model_call_details_after_days: int | None = None   # drop input/output token rows
+    prune_semantic_audits_after_days: int | None = None      # drop semantic audit records
+    prune_finding_evidence_after_days: int | None = None     # drop per-finding evidence rows
 
 
 class ValidationConfig(BaseModel):

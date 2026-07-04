@@ -742,6 +742,27 @@ def _prune_run_ids(
     return payload
 
 
+def _delete_run_artifacts_on_completion(
+    *,
+    cwd: Path,
+    config: EngineConfig,
+    run_id: str,
+    final_state: str,
+) -> bool:
+    """Delete physical artifact files for a run that just reached a terminal state.
+
+    Returns True if deletion was performed, False if skipped (not configured or
+    not a terminal state).  DuckDB records are never touched here — only the
+    .grind/artifacts/<run_id>/ directory is removed.
+    """
+    if not config.retention.delete_artifacts_on_completion:
+        return False
+    if final_state not in ("completed", "failed", "aborted"):
+        return False
+    _delete_run_artifacts(artifacts_root=config.artifacts_root(cwd), run_id=run_id)
+    return True
+
+
 def _auto_prune_if_configured(*, cwd: Path, config: EngineConfig, retrieval_service: LanceDBRetrievalService) -> dict[str, object] | None:
     if config.retention.mode != "auto":
         return None
@@ -1369,7 +1390,8 @@ def build_parser() -> argparse.ArgumentParser:
     retrieval_search.add_argument("--json", action="store_true")
 
     prune = subparsers.add_parser("prune")
-    prune.add_argument("--keep-last", type=int, required=True)
+    prune.add_argument("--keep-last", type=int, default=None)
+    prune.add_argument("--all", action="store_true", dest="prune_all", help="Prune every terminal run (keep-last 0). Equivalent to --keep-last 0.")
     prune.add_argument("--cwd", type=Path)
     prune.add_argument("--config", dest="config_path", type=Path)
     prune.add_argument("--dry-run", action="store_true")
@@ -1585,6 +1607,10 @@ def main(argv: list[str] | None = None) -> int:
         auto_prune = _auto_prune_if_configured(cwd=cwd, config=config, retrieval_service=retrieval_service)
         if auto_prune is not None:
             payload["auto_prune"] = auto_prune
+        _delete_run_artifacts_on_completion(
+            cwd=cwd, config=config, run_id=outcome.run_id,
+            final_state=outcome.final_state.value,
+        )
         if args.json:
             print(json.dumps(payload, indent=2))
         else:
@@ -1673,6 +1699,10 @@ def main(argv: list[str] | None = None) -> int:
         auto_prune = _auto_prune_if_configured(cwd=cwd, config=config, retrieval_service=retrieval_service)
         if auto_prune is not None:
             payload["auto_prune"] = auto_prune
+        _delete_run_artifacts_on_completion(
+            cwd=cwd, config=config, run_id=outcome.run_id,
+            final_state=outcome.final_state.value,
+        )
         if args.json:
             print(json.dumps(payload, indent=2))
         else:
@@ -1694,17 +1724,25 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "prune":
-        if args.keep_last < 0:
+        prune_all = getattr(args, "prune_all", False)
+        keep_last = getattr(args, "keep_last", None)
+
+        if prune_all:
+            keep_last = 0
+        elif keep_last is None:
+            print("specify --keep-last N or --all", file=sys.stderr)
+            return 2
+        elif keep_last < 0:
             print("--keep-last must be >= 0", file=sys.stderr)
             return 2
 
         run_ids = _terminal_run_ids_to_prune(
             database_path=config.state_path(cwd),
             db_uri=config.state_db_uri(),
-            keep_last=args.keep_last,
+            keep_last=keep_last,
         )
         payload = {
-            "keep_last": args.keep_last,
+            "keep_last": keep_last,
             "dry_run": args.dry_run,
             "run_ids": run_ids,
         }
