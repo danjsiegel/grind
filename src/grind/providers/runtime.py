@@ -94,15 +94,28 @@ def extract_json_output(stdout: str) -> Any:
     if not payload:
         raise ModelInvocationError("model returned empty response")
     try:
-        return json.loads(payload)
+        parsed = json.loads(payload)
     except json.JSONDecodeError as error:
         embedded = _extract_embedded_json_candidate(stdout)
         if embedded is not None:
             try:
-                return json.loads(embedded)
+                parsed = json.loads(embedded)
             except json.JSONDecodeError:
                 pass
+            else:
+                if not isinstance(parsed, dict):
+                    raise ModelInvocationError(
+                        f"model returned a JSON {type(parsed).__name__} instead of an object"
+                    )
+                return parsed
         raise ModelInvocationError(f"model returned non-JSON response: {error}") from error
+
+    if not isinstance(parsed, dict):
+        raise ModelInvocationError(
+            f"model returned a JSON {type(parsed).__name__} instead of an object: "
+            f"{str(payload)[:120]}"
+        )
+    return parsed
 
 
 def _build_command(profile: ModelProfileConfig, *, prompt: str) -> list[str]:

@@ -85,13 +85,15 @@ class CheckerConfig(BaseModel):
 class AdjudicationConfig(BaseModel):
     require_model_review_on_semantic_hard_fail: bool = False
     # consensus_enabled activates multi-vote adjudication for high-severity or
-    # hard-fail findings.  Currently all panel members use the same adjudicator
-    # model profile (single-model statistical sampling, not true multi-model
-    # consensus).  The critical_disagreement hold path is fully wired.
+    # hard-fail findings.  The critical_disagreement hold path is fully wired.
     consensus_enabled: bool = False
     consensus_member_labels: list[str] = Field(
         default_factory=lambda: ["security_auditor", "senior_architect", "testing_specialist"]
     )
+    # Maps member label → model ID string for per-member model overrides.
+    # When a label has no entry, the default adjudicator profile is used
+    # (zero behavior change for unconfigured labels).
+    consensus_model_profiles: dict[str, str] = Field(default_factory=dict)
 
 
 class ModelProfileConfig(BaseModel):

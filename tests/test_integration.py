@@ -567,3 +567,147 @@ def test_run_full_workflow_on_quack(tmp_path: Path, monkeypatch, capsys) -> None
         assert len(transition_rows) >= 2, f"expected at least CREATED→PLANNING and PLANNING→AWAITING; got {transition_rows}"
     finally:
         conn2.close()
+
+
+def test_consensus_adjudication_uses_distinct_models_when_profile_override_set(tmp_path: Path) -> None:
+    """Consensus adjudication with two members where one has a profile override uses distinct model names.
+
+    Verifies that _run_consensus_adjudication_stage resolves per-member ModelProfileConfig when
+    consensus_model_profiles is set, and that the recorded model_calls contain both the default
+    adjudicator model and the overridden model name.
+    """
+    from grind.config import AdjudicationConfig, EngineConfig, ModelProfileConfig
+    from grind.engine.orchestrator import (
+        MinimalOrchestrator,
+        SemanticAuditStageResult,
+        SemanticAuditResponsePayload,
+        AdjudicatorResponsePayload,
+    )
+    from grind.engine.evidence_verifier import EvidenceVerificationReport
+    from grind.models.difference_surface import DifferenceSurface
+    from grind.models import Run, Task
+    from grind.models.enums import RunState, OperatorStatus, TaskSourceKind
+
+    DEFAULT_MODEL = "default-model-abc"
+    OVERRIDE_MODEL = "alternative-model-xyz"
+
+    # Build a minimal config with two consensus members, one having a model override.
+    adjudication_config = AdjudicationConfig(
+        consensus_enabled=True,
+        consensus_member_labels=["label_a", "label_b"],
+        consensus_model_profiles={"label_b": OVERRIDE_MODEL},
+    )
+    engine_config = EngineConfig(adjudication=adjudication_config)
+    engine_config.models["adjudicator"] = ModelProfileConfig(
+        provider="github_cli",
+        model=DEFAULT_MODEL,
+    )
+
+    # Build a stub orchestrator without invoking __init__.
+    orch = object.__new__(MinimalOrchestrator)
+    orch.config = engine_config
+    orch.cwd = tmp_path
+
+    # Stub artifact_store: write_text and write_json return objects with .artifact_id.
+    def _make_artifact(artifact_type="stub"):
+        art = MagicMock()
+        art.artifact_id = f"artifact_{artifact_type}"
+        return art
+
+    artifact_store = MagicMock()
+    artifact_store.write_text.side_effect = lambda **kw: _make_artifact(kw.get("artifact_type", "text"))
+    artifact_store.write_json.side_effect = lambda **kw: _make_artifact(kw.get("artifact_type", "json"))
+    orch.artifact_store = artifact_store
+
+    # Track which model names were passed to invoke_text_prompt.
+    invoked_models: list[str] = []
+
+    stub_response_json = json.dumps({"summary": "ok", "dispositions": []})
+
+    def fake_invoke(profile, *, prompt, cwd, timeout_seconds=300):
+        invoked_models.append(profile.model)
+        return ModelInvocationResult(
+            command=["fake-adjudicator"],
+            stdout=stub_response_json,
+            stderr="",
+            returncode=0,
+        )
+
+    # Stub store: model_calls.create, adjudication_panels, adjudication_votes, stages, artifacts.
+    store = MagicMock()
+    model_call_records: list[MagicMock] = []
+    store.model_calls.create.side_effect = lambda rec: model_call_records.append(rec)
+
+    # Stub the methods called on self that don't need real implementations.
+    orch._adjudicator_prompt = MagicMock(return_value="prompt text")
+    orch._record_invocation_cost = MagicMock()
+    orch._normalize_disposition_signature = MagicMock(return_value="same-sig")
+    orch._persist_dispositions = MagicMock(return_value=([], []))
+    orch._transition = MagicMock()
+
+    # Build minimal domain objects.
+    run = Run(
+        run_id="run_consensus_test",
+        repo_path=str(tmp_path),
+        policy_pack_path=str(tmp_path),
+        policy_schema_ver="1",
+        requested_objective="test consensus",
+        state=RunState.ADJUDICATING,
+        operator_status=OperatorStatus.NONE,
+    )
+    task = Task(
+        task_id="task_consensus_test",
+        run_id=run.run_id,
+        sequence=0,
+        source_kind=TaskSourceKind.INLINE,
+        raw_input="test consensus objective",
+    )
+    surface = DifferenceSurface(
+        surface_id="surf_1",
+        run_id=run.run_id,
+        task_id=task.task_id,
+        iteration=1,
+    )
+    audit_report = SemanticAuditResponsePayload(
+        audit_id="audit_1",
+        capability_level="filesystem",
+        hard_fail=False,
+    )
+    semantic_audit = SemanticAuditStageResult(
+        stage_id="stage_audit_1",
+        surface=surface,
+        surface_artifact_id="art_surface",
+        report=audit_report,
+        report_artifact_id="art_report",
+    )
+    evidence = EvidenceVerificationReport(report_id="ev_1")
+
+    with patch("grind.engine.orchestrator.invoke_text_prompt", side_effect=fake_invoke):
+        result = orch._run_consensus_adjudication_stage(
+            store=store,
+            run=run,
+            task=task,
+            findings=[],
+            iteration=1,
+            semantic_audit=semantic_audit,
+            evidence_verification=evidence,
+            evidence_verification_artifact_id="art_ev",
+        )
+
+    # Both members should have been invoked.
+    assert len(invoked_models) == 2, f"expected 2 invocations, got {invoked_models}"
+
+    # The two invocations must use distinct model names.
+    assert set(invoked_models) == {DEFAULT_MODEL, OVERRIDE_MODEL}, (
+        f"expected distinct models {{{DEFAULT_MODEL!r}, {OVERRIDE_MODEL!r}}}, got {invoked_models}"
+    )
+
+    # label_a (no override) must use the default model.
+    assert invoked_models[0] == DEFAULT_MODEL
+    # label_b (override) must use the override model.
+    assert invoked_models[1] == OVERRIDE_MODEL
+
+    # model_calls recorded for the store must also carry the correct model names.
+    recorded_model_names = [rec.model_name for rec in model_call_records]
+    assert DEFAULT_MODEL in recorded_model_names, f"default model not in model_calls: {recorded_model_names}"
+    assert OVERRIDE_MODEL in recorded_model_names, f"override model not in model_calls: {recorded_model_names}"
