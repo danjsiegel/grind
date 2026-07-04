@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import subprocess
 from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import duckdb
 import yaml

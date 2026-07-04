@@ -3050,14 +3050,15 @@ class MinimalOrchestrator:
         evidence_verification: EvidenceVerificationReport,
         evidence_verification_artifact_id: str,
     ) -> AdjudicationStageResult:
-        # NOTE: All panel members use the same adjudicator model profile; this is
-        # statistical sampling of one model, not true multi-model consensus.  The
-        # critical_disagreement hold path is fully wired and will trigger when the
-        # same model returns inconsistent dispositions across invocations.
         adjudicator = self._required_model("adjudicator")
+        has_override = any(
+            label in self.config.adjudication.consensus_model_profiles
+            for label in self.config.adjudication.consensus_member_labels
+        )
+        panel_note = "multi-model-panel" if has_override else "single-model-panel"
         _logger.info(
-            "consensus_adjudication  run=%s  iteration=%d  members=%d  note=single-model-panel",
-            run.run_id, iteration, len(self.config.adjudication.consensus_member_labels),
+            "consensus_adjudication  run=%s  iteration=%d  members=%d  note=%s",
+            run.run_id, iteration, len(self.config.adjudication.consensus_member_labels), panel_note,
         )
         stage_id = _prefixed_id("stage")
         panel_id = _prefixed_id("panel")
@@ -3089,6 +3090,14 @@ class MinimalOrchestrator:
         )
         vote_payloads: list[tuple[AdjudicatorResponsePayload, str]] = []
         for member_label in self.config.adjudication.consensus_member_labels:
+            # Resolve per-member model profile: if consensus_model_profiles has an
+            # entry for this label, copy the adjudicator profile and override the
+            # model field.  Otherwise fall back to the default adjudicator profile.
+            model_override = self.config.adjudication.consensus_model_profiles.get(member_label)
+            if model_override:
+                member_profile = adjudicator.model_copy(update={"model": model_override})
+            else:
+                member_profile = adjudicator
             prompt_artifact_id = _prefixed_id("artifact")
             response_artifact_id = _prefixed_id("artifact")
             output_artifact_id = _prefixed_id("artifact")
@@ -3120,12 +3129,12 @@ class MinimalOrchestrator:
             )
             store.artifacts.create(prompt_artifact)
             try:
-                result = invoke_text_prompt(adjudicator, prompt=prompt, cwd=self.cwd, timeout_seconds=adjudicator.timeout_seconds)
+                result = invoke_text_prompt(member_profile, prompt=prompt, cwd=self.cwd, timeout_seconds=member_profile.timeout_seconds)
                 self._record_model_call(
                     store=store,
                     run_id=run.run_id,
                     stage=stage,
-                    profile=adjudicator,
+                    profile=member_profile,
                     role=ModelRole.ADJUDICATOR,
                     result=result,
                     status="completed",
@@ -3139,8 +3148,8 @@ class MinimalOrchestrator:
                     suffix=".json",
                     metadata={
                         "stage_name": "adjudicating",
-                        "provider": adjudicator.provider,
-                        "model": adjudicator.model,
+                        "provider": member_profile.provider,
+                        "model": member_profile.model,
                         "panel_id": panel_id,
                         "member_label": member_label,
                     },
@@ -3162,10 +3171,10 @@ class MinimalOrchestrator:
                         run_id=run.run_id,
                         stage_id=stage_id,
                         member_label=member_label,
-                        provider=adjudicator.provider,
-                        model_name=adjudicator.model,
-                        runtime_agent=adjudicator.agent,
-                        runtime_variant=adjudicator.variant,
+                        provider=member_profile.provider,
+                        model_name=member_profile.model,
+                        runtime_agent=member_profile.agent,
+                        runtime_variant=member_profile.variant,
                         response_artifact_id=response_artifact.artifact_id,
                         output_artifact_id=output_artifact.artifact_id,
                         payload=payload.model_dump(mode="json"),
@@ -3179,7 +3188,7 @@ class MinimalOrchestrator:
                         store=store,
                         run_id=run.run_id,
                         stage=stage,
-                        profile=adjudicator,
+                        profile=member_profile,
                         role=ModelRole.ADJUDICATOR,
                         result=error.result,
                         status="failed",
