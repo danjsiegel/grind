@@ -664,6 +664,87 @@ def _vacuum_database(*, database_path: Path, db_uri: str | None) -> None:
         store.connection.execute("VACUUM")
 
 
+def _deep_prune_aged_records(
+    *,
+    database_path: Path,
+    db_uri: str | None,
+    config: EngineConfig,
+) -> dict[str, int]:
+    """Delete aged-out detail records based on per-table retention windows.
+
+    Operates only on terminal runs (completed/failed/aborted).  The run record
+    itself and finding summaries are never removed here — only the bulky detail
+    rows (model call tokens, semantic audit JSON, finding evidence snippets).
+
+    Returns counts of deleted rows per table.
+    """
+    from datetime import datetime, timezone, timedelta
+
+    deleted: dict[str, int] = {
+        "model_calls_deleted": 0,
+        "semantic_audits_deleted": 0,
+        "finding_evidence_deleted": 0,
+    }
+
+    terminal_states = "('completed', 'failed', 'aborted')"
+    now = datetime.now(timezone.utc)
+
+    with open_state_store(database_path, db_uri=db_uri) as store:
+        if config.retention.prune_model_call_details_after_days is not None:
+            cutoff = now - timedelta(days=config.retention.prune_model_call_details_after_days)
+            rows = store.connection.execute(
+                f"""
+                DELETE FROM model_calls
+                WHERE run_id IN (
+                    SELECT run_id FROM runs
+                    WHERE created_at < ? AND state IN {terminal_states}
+                )
+                """,
+                [cutoff],
+            ).fetchall()
+            deleted["model_calls_deleted"] = store.connection.execute(
+                "SELECT changes()"
+            ).fetchone()[0] or 0
+
+        if config.retention.prune_semantic_audits_after_days is not None:
+            cutoff = now - timedelta(days=config.retention.prune_semantic_audits_after_days)
+            store.connection.execute(
+                f"""
+                DELETE FROM semantic_audits
+                WHERE run_id IN (
+                    SELECT run_id FROM runs
+                    WHERE created_at < ? AND state IN {terminal_states}
+                )
+                """,
+                [cutoff],
+            )
+            deleted["semantic_audits_deleted"] = store.connection.execute(
+                "SELECT changes()"
+            ).fetchone()[0] or 0
+
+        if config.retention.prune_finding_evidence_after_days is not None:
+            cutoff = now - timedelta(days=config.retention.prune_finding_evidence_after_days)
+            store.connection.execute(
+                f"""
+                DELETE FROM finding_evidence
+                WHERE finding_id IN (
+                    SELECT f.finding_id FROM findings f
+                    JOIN runs r ON f.run_id = r.run_id
+                    WHERE r.created_at < ? AND r.state IN {terminal_states}
+                )
+                """,
+                [cutoff],
+            )
+            deleted["finding_evidence_deleted"] = store.connection.execute(
+                "SELECT changes()"
+            ).fetchone()[0] or 0
+
+    if any(deleted.values()):
+        _vacuum_database(database_path=database_path, db_uri=db_uri)
+
+    return deleted
+
+
 def _cleanup_artifact_layout(
     *,
     database_path: Path,
@@ -776,13 +857,26 @@ def _auto_prune_if_configured(*, cwd: Path, config: EngineConfig, retrieval_serv
         keep_last=keep_last,
     )
     try:
-        return _prune_run_ids(
+        result = _prune_run_ids(
             run_ids=run_ids,
             database_path=config.state_path(cwd),
             db_uri=config.state_db_uri(),
             artifacts_root=config.artifacts_root(cwd),
             retrieval_service=retrieval_service,
         )
+        # Also run the time-based deep prune when any windows are configured.
+        if any([
+            config.retention.prune_model_call_details_after_days,
+            config.retention.prune_semantic_audits_after_days,
+            config.retention.prune_finding_evidence_after_days,
+        ]):
+            deep = _deep_prune_aged_records(
+                database_path=config.state_path(cwd),
+                db_uri=config.state_db_uri(),
+                config=config,
+            )
+            result.update(deep)
+        return result
     except Exception as exc:
         # Quack transport errors (e.g. index constraint bugs) must not turn a
         # successful run into a failure. Surface as a skipped prune.
@@ -1392,6 +1486,7 @@ def build_parser() -> argparse.ArgumentParser:
     prune = subparsers.add_parser("prune")
     prune.add_argument("--keep-last", type=int, default=None)
     prune.add_argument("--all", action="store_true", dest="prune_all", help="Prune every terminal run (keep-last 0). Equivalent to --keep-last 0.")
+    prune.add_argument("--deep", action="store_true", dest="prune_deep", help="Also delete aged model_call, semantic_audit, and finding_evidence rows per retention config windows.")
     prune.add_argument("--cwd", type=Path)
     prune.add_argument("--config", dest="config_path", type=Path)
     prune.add_argument("--dry-run", action="store_true")
@@ -1756,6 +1851,18 @@ def main(argv: list[str] | None = None) -> int:
                     retrieval_service=retrieval_service,
                 )
             )
+            # --deep: also age out detail rows per retention config windows.
+            if getattr(args, "prune_deep", False) or any([
+                config.retention.prune_model_call_details_after_days,
+                config.retention.prune_semantic_audits_after_days,
+                config.retention.prune_finding_evidence_after_days,
+            ]):
+                deep = _deep_prune_aged_records(
+                    database_path=config.state_path(cwd),
+                    db_uri=config.state_db_uri(),
+                    config=config,
+                )
+                payload.update(deep)
         else:
             payload.update(
                 {
@@ -1771,7 +1878,7 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(payload, indent=2))
         else:
             print(f"runs selected: {len(run_ids)}")
-            print(f"keep last terminal runs: {args.keep_last}")
+            print(f"keep last terminal runs: {keep_last}")
             if args.dry_run:
                 print("mode: dry_run")
             else:
@@ -1779,6 +1886,10 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"artifacts pruned: {payload['artifacts_pruned']}")
                 print(f"artifact bytes pruned: {payload['artifact_bytes_pruned']}")
                 print(f"retrieval documents pruned: {payload['retrieval_documents_pruned']}")
+                if "model_calls_deleted" in payload:
+                    print(f"model_calls aged out: {payload['model_calls_deleted']}")
+                    print(f"semantic_audits aged out: {payload['semantic_audits_deleted']}")
+                    print(f"finding_evidence aged out: {payload['finding_evidence_deleted']}")
             for run_id in run_ids:
                 print(f"run_id: {run_id}")
         return 0
