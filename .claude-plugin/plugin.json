@@ -1,0 +1,31 @@
+{
+  "name": "grind",
+  "version": "0.1.0",
+  "description": "Evidence-driven PDCA orchestration — plan, implement, validate, check, decide. Nothing ships without passing review.",
+  "author": {
+    "name": "Dan Siegel"
+  },
+  "homepage": "https://github.com/dansiegel/grind",
+  "license": "MIT",
+  "keywords": [
+    "pdca",
+    "orchestration",
+    "agents",
+    "duckdb",
+    "workflow"
+  ],
+  "skills": "./skills/",
+  "requires-contract": ">=3,<4",
+  "interface": {
+    "displayName": "Grind",
+    "shortDescription": "PDCA orchestration with DuckDB audit ledger",
+    "longDescription": "Grind runs plan/do/check/act workflows against a repository. Nothing is called done unless it survives validation and independent review. Operator holds surface at evidence-first gate briefs. All state lives in a DuckDB ledger.",
+    "developerName": "Dan Siegel",
+    "category": "workflow",
+    "capabilities": [
+      "Interactive",
+      "Write"
+    ],
+    "websiteURL": "https://github.com/dansiegel/grind"
+  }
+}

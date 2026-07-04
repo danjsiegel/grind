@@ -1,0 +1,32 @@
+# /grind:resume
+
+Resume a held run after an operator hold.
+
+## Usage
+
+`/grind:resume [run_id]`
+
+## Steps
+
+1. If no `run_id` provided, get current run from `uv run grind status --json`.
+
+2. Check the current hold type:
+   ```
+   uv run grind hold-reason <run_id> --json
+   ```
+
+   Handle by hold type:
+   - `plan_review` → use `/grind:approve` instead (redirect the user)
+   - `validation_blocked` → show the failed commands; ask if the user wants to fix them or update the policy with `grind patch-policy`
+   - `diminishing_returns` or `max_iterations` → show findings with `/grind:findings`; ask whether to extend iterations or abort
+   - `scope_expansion` → show violated files; ask the user to update `safe_paths` in policy pack first
+   - `merge_conflict` → instruct user to resolve the git conflict manually, then resume
+   - terminal state (`completed`, `failed`, `aborted`) → say "Run is already <STATE>. Use `/grind:status` for next steps."
+
+3. For holds that are safe to resume directly:
+   ```
+   uv run grind resume <run_id> --json
+   ```
+   While running, tell the user what stage is executing.
+
+4. When resume returns: call `/grind:status` and show the outcome.
