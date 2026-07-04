@@ -311,6 +311,8 @@ class ActStageResponsePayload(BaseModel):
     triage: list[ActTriagePayload] = Field(default_factory=list)
     remaining_open_issues: list[str] = Field(default_factory=list)
     new_uncertainties: list[str] = Field(default_factory=list)
+    touched_files: list[str] = Field(default_factory=list)
+    touched_symbols: list[str] = Field(default_factory=list)
 
 
 class CheckerFindingPayload(BaseModel):
@@ -1285,6 +1287,9 @@ class MinimalOrchestrator:
                 "checkpoint_count": len(checkpoints),
                 "latest_checkpoint_id": checkpoints[-1].checkpoint_id if checkpoints else None,
                 "updated_at": run.updated_at.isoformat(),
+                "run_worktree_path": run.run_worktree_path,
+                "run_branch": run.run_branch,
+                "run_head_sha": run.run_head_sha,
             }
 
     def report(self, *, run_id: str | None = None) -> dict[str, object]:
@@ -2174,7 +2179,7 @@ class MinimalOrchestrator:
         iteration: int,
         findings: list[Finding],
     ) -> ActStageResponsePayload:
-        implementer = self._required_model("implementer")
+        actor = self._required_model("actor")
         prompt_artifact_id = _prefixed_id("artifact")
         response_artifact_id = _prefixed_id("artifact")
         output_artifact_id = _prefixed_id("artifact")
@@ -2190,7 +2195,7 @@ class MinimalOrchestrator:
             artifact_type="act_prompt",
             content=prompt,
             suffix=".md",
-            metadata={"stage_name": "acting", "role": ModelRole.IMPLEMENTER.value},
+            metadata={"stage_name": "acting", "role": ModelRole.ACTOR.value},
         )
         stage = Stage(
             stage_id=stage_id,
@@ -2198,11 +2203,11 @@ class MinimalOrchestrator:
             task_id=task.task_id,
             stage_name="acting",
             status=StageStatus.RUNNING,
-            model_role=ModelRole.IMPLEMENTER,
-            model_name=implementer.model,
-            provider=implementer.provider,
-            runtime_agent=implementer.agent,
-            runtime_variant=implementer.variant,
+            model_role=ModelRole.ACTOR,
+            model_name=actor.model,
+            provider=actor.provider,
+            runtime_agent=actor.agent,
+            runtime_variant=actor.variant,
             prompt_artifact_id=prompt_artifact_id,
             response_artifact_id=response_artifact_id,
             output_artifact_id=output_artifact_id,
@@ -2212,13 +2217,13 @@ class MinimalOrchestrator:
         store.stages.create(stage)
 
         try:
-            result = invoke_text_prompt(implementer, prompt=prompt, cwd=self.cwd, timeout_seconds=implementer.timeout_seconds)
+            result = invoke_text_prompt(actor, prompt=prompt, cwd=self.cwd, timeout_seconds=actor.timeout_seconds)
             self._record_model_call(
                 store=store,
                 run_id=run.run_id,
                 stage=stage,
-                profile=implementer,
-                role=ModelRole.IMPLEMENTER,
+                profile=actor,
+                role=ModelRole.ACTOR,
                 result=result,
                 status="completed",
             )
@@ -2229,7 +2234,7 @@ class MinimalOrchestrator:
                 artifact_type="act_response",
                 content=result.stdout + "\n",
                 suffix=".json",
-                metadata={"stage_name": "acting", "provider": implementer.provider, "model": implementer.model},
+                metadata={"stage_name": "acting", "provider": actor.provider, "model": actor.model},
             )
             payload = ActStageResponsePayload.model_validate(extract_json_output(result.stdout))
             output_artifact = self.artifact_store.write_json(
@@ -2254,8 +2259,8 @@ class MinimalOrchestrator:
                     store=store,
                     run_id=run.run_id,
                     stage=stage,
-                    profile=implementer,
-                    role=ModelRole.IMPLEMENTER,
+                    profile=actor,
+                    role=ModelRole.ACTOR,
                     result=error.result,
                     status="failed",
                     error_reason=str(error),
@@ -3745,8 +3750,9 @@ class MinimalOrchestrator:
             findings_summary,
             "",
             "Return exactly this JSON shape:",
-            '{"triage":[{"finding_id":"...","action":"fixed","justification":"...","fix_artifact_id":null,"requested_validation_ids":[]}],"remaining_open_issues":[],"new_uncertainties":[]}',
+            '{"triage":[{"finding_id":"...","action":"fixed","justification":"...","fix_artifact_id":null,"requested_validation_ids":[]}],"remaining_open_issues":[],"new_uncertainties":[],"touched_files":["src/foo.py"],"touched_symbols":["Foo.bar"]}',
             "",
+            "Report all files you modified or created in touched_files. Report all symbols you modified in touched_symbols.",
             "Keep fixes minimal and only include JSON in your response.",
         ])
         return "\n".join(lines)
@@ -3763,12 +3769,21 @@ class MinimalOrchestrator:
         }
 
     def _observed_delta_from_act_output(self, payload: ActStageResponsePayload, *, prev_delta: dict[str, object] | None = None) -> dict[str, object]:
-        # Carry forward the reported_touched_files from the previous delta so the
-        # diff surface doesn't re-flag the same files as unreported on every iteration.
-        prev_touched = list(prev_delta.get("reported_touched_files", [])) if prev_delta else []
+        # Merge Act-reported touched files with previous Do/Act touched files so
+        # the diff surface doesn't flag Act-touched files as unreported (F5 fix).
+        prev_touched: list[str] = list(prev_delta.get("reported_touched_files", [])) if prev_delta else []
+        act_touched: list[str] = list(payload.touched_files)
+        # Deduplicate while preserving order: prev files first, then new Act files.
+        seen: set[str] = set(prev_touched)
+        merged = list(prev_touched)
+        for f in act_touched:
+            if f not in seen:
+                seen.add(f)
+                merged.append(f)
         return {
             "source_stage": "acting",
-            "reported_touched_files": prev_touched,
+            "reported_touched_files": merged,
+            "reported_touched_symbols": list(payload.touched_symbols),
             "triage": [item.model_dump(mode="json") for item in payload.triage],
             "remaining_open_issues": payload.remaining_open_issues,
             "new_uncertainties": payload.new_uncertainties,

@@ -182,7 +182,7 @@ def test_init_writes_default_engine_yaml(tmp_path: Path, capsys) -> None:
     assert "path: .grind/state/lancedb" in content
     assert "keep_last_terminal_runs:" in content
     assert "validation:" in content
-    assert "schema version: 8" in captured.out
+    assert "schema version: 9" in captured.out
 
 
 def test_init_refuses_to_overwrite_existing_config(tmp_path: Path, capsys) -> None:

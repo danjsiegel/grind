@@ -84,6 +84,11 @@ class CheckerConfig(BaseModel):
     # finding is filed when the suite has a gap; "Refuted nothing material" is
     # a valid outcome when validation is solid.
     adversarial_probe: bool = False
+    # Strategy for the adversarial probe section (only active when adversarial_probe=True).
+    # claim_break: find strongest claim, propose minimal breaking edit, assess test gap (default).
+    # property_derive: derive expected invariants from objective, verify each against surface.
+    # both: property_derive first, then claim_break.
+    adversarial_probe_strategy: Literal["claim_break", "property_derive", "both"] = "claim_break"
 
 
 class AdjudicationConfig(BaseModel):
@@ -108,6 +113,15 @@ class ModelProfileConfig(BaseModel):
     timeout_seconds: int = Field(default=300, ge=30)
 
 
+class SupervisionConfig(BaseModel):
+    # When enabled, a supervision stage runs after parallel Do to verify agent claims.
+    # Runs only when parallelism is enabled and tasks are decomposed.
+    enabled: bool = False
+    hard_fail_on_hallucination: bool = True
+    # Falls back to checker profile if supervisor key absent from config.models
+    model_role: str = "supervisor"
+
+
 class ParallelismConfig(BaseModel):
     # When enabled, the planner is asked to emit a task_decomposition JSON block
     # and the orchestrator fans out to one git worktree per task before merging.
@@ -123,25 +137,40 @@ class ParallelismConfig(BaseModel):
     # at .grind/worktrees/<run_id>/work. Requires the target repo to be a git
     # repo. Enables multiple concurrent grind workers to operate without
     # filesystem conflicts while sharing the same Quack-backed DuckDB ledger.
+    # Should be True when enabled=True (whole-run isolation). False is safe only
+    # for single-worker runs where collision risk is acceptable.
     isolate_runs: bool = False
+    # Parallel execution mode:
+    #   branch_isolation (default): each task executor gets its own linked git worktree.
+    #     Safe for any scope quality. Attribution via git diff per task branch.
+    #   lease_coordination: all executors write into the session worktree (same checkout).
+    #     Faster but requires scope_enforcement=strict and airtight scope declarations.
+    parallel_mode: Literal["branch_isolation", "lease_coordination"] = "branch_isolation"
 
 
 def default_model_profiles() -> dict[str, ModelProfileConfig]:
     return {
-    "planner": ModelProfileConfig(provider="github_cli", model=DEFAULT_GITHUB_MODEL),
+        "planner": ModelProfileConfig(provider="github_cli", model=DEFAULT_GITHUB_MODEL),
         "implementer": ModelProfileConfig(
             provider="kilo_cli",
-      model=DEFAULT_KILO_MODEL,
+            model=DEFAULT_KILO_MODEL,
             agent="code",
             variant="thinking",
         ),
         "checker": ModelProfileConfig(
             provider="kilo_cli",
-      model=DEFAULT_KILO_MODEL,
+            model=DEFAULT_KILO_MODEL,
             agent="ask",
             variant="instant",
         ),
-    "adjudicator": ModelProfileConfig(provider="github_cli", model=DEFAULT_GITHUB_MODEL),
+        "adjudicator": ModelProfileConfig(provider="github_cli", model=DEFAULT_GITHUB_MODEL),
+        "actor": ModelProfileConfig(provider="github_cli", model=DEFAULT_GITHUB_MODEL),
+        "supervisor": ModelProfileConfig(
+            provider="kilo_cli",
+            model=DEFAULT_KILO_MODEL,
+            agent="ask",
+            variant="instant",
+        ),
     }
 
 
@@ -155,6 +184,7 @@ class EngineConfig(BaseModel):
     checker: CheckerConfig = Field(default_factory=CheckerConfig)
     adjudication: AdjudicationConfig = Field(default_factory=AdjudicationConfig)
     parallelism: ParallelismConfig = Field(default_factory=ParallelismConfig)
+    supervision: SupervisionConfig = Field(default_factory=SupervisionConfig)
     models: dict[str, ModelProfileConfig] = Field(default_factory=default_model_profiles)
 
     def state_db_uri(self) -> str | None:
@@ -274,6 +304,13 @@ def render_default_engine_config() -> str:
           # so the checker reviews only the authoritative filesystem delta, not
           # what the implementer said it touched (adversarial review mode).
           fresh_context: false
+          # adversarial_probe_strategy: claim_break  # claim_break | property_derive | both
+
+        supervision:
+          # enabled: true activates per-task hallucination detection after parallel Do.
+          # Requires task decomposition with scope_paths. Zero behavior change when disabled.
+          enabled: false
+          hard_fail_on_hallucination: true
 
         models:
           planner:
@@ -295,6 +332,16 @@ def render_default_engine_config() -> str:
           adjudicator:
             provider: github_cli
             model: {github_model}
+
+          actor:
+            provider: github_cli
+            model: {github_model}
+
+          supervisor:
+            provider: kilo_cli
+            model: {kilo_model}
+            agent: ask
+            variant: instant
         """
     ).format(
         github_model=DEFAULT_GITHUB_MODEL,

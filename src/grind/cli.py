@@ -325,6 +325,8 @@ _HOLD_TYPE_LABELS: dict[str, str] = {
     "critical_disagreement": "CRITICAL DISAGREEMENT",
     "lease_conflict": "LEASE CONFLICT",
     "manual": "MANUAL HOLD",
+    "main_diverged": "MAIN DIVERGED",
+    "supervision_blocked": "SUPERVISION BLOCKED",
 }
 
 
@@ -371,6 +373,12 @@ def _hold_direction(hold_type: str | None, context: dict[str, object]) -> str:
         return "Adjudicators split on a critical finding — unanimous verdict required"
     if hold_type == "lease_conflict":
         return f"Run locked by worker {context.get('worker_id', 'unknown')}"
+    if hold_type == "main_diverged":
+        return "Main branch has advanced past this run's base SHA — merge would be stale"
+    if hold_type == "supervision_blocked":
+        hallucinating = context.get("hallucinating_task_ids", [])
+        n = len(hallucinating) if isinstance(hallucinating, list) else 1
+        return f"Supervision detected {n} hallucinating task(s) — hard-fail active"
     return "Run held — manual review required"
 
 
@@ -400,6 +408,10 @@ def _hold_recommendation(hold_type: str | None) -> str:
         return "review findings — adjudicators disagree; manual verdict required"
     if hold_type == "lease_conflict":
         return "wait — check for concurrent grind processes on this run"
+    if hold_type == "main_diverged":
+        return "rebase or abort — update run base SHA after manually reconciling main, then resume"
+    if hold_type == "supervision_blocked":
+        return "reject — inspect hallucinating tasks, then replan or abort"
     return "review — inspect hold details before deciding"
 
 
@@ -477,6 +489,41 @@ def _print_hold_brief(
         print("Decision:")
         print(f"  extend:   grind patch-policy {run_id} --max-iterations <N>  (or --budget-limit-usd <X>)")
         print(f"  resume:   {_resume_command(run_id=run_id, cwd=cwd, config_path=config_path)}")
+        print(f"  abort:    grind abort {run_id}")
+        print(f"  findings: grind findings --run-id {run_id}")
+
+    elif hold_type == "main_diverged":
+        print()
+        run_wt_path = context.get("run_worktree_path")
+        run_branch = context.get("run_branch")
+        run_base_sha = context.get("run_base_sha")
+        if run_wt_path:
+            print(f"  Workspace: {run_wt_path} (branch: {run_branch})")
+        if run_base_sha:
+            print(f"  Base SHA at run start: {run_base_sha}")
+        diverging = context.get("diverging_commits", [])
+        if diverging:
+            print(f"  Commits on main since base ({len(diverging)}):")
+            for sha in diverging[:5]:
+                print(f"    {sha}")
+        print()
+        print("Decision:")
+        print(f"  inspect:  {_inspect_command(run_id=run_id, cwd=cwd, config_path=config_path)}")
+        print(f"  resume:   {_resume_command(run_id=run_id, cwd=cwd, config_path=config_path)} (after reconciling main)")
+        print(f"  abort:    grind abort {run_id}")
+
+    elif hold_type == "supervision_blocked":
+        print()
+        task_verdicts = context.get("task_verdicts", {})
+        hallucinating_ids = context.get("hallucinating_task_ids", [])
+        if hallucinating_ids:
+            print(f"  Hallucinating tasks ({len(hallucinating_ids)}):")
+            for tid in hallucinating_ids:
+                verdict = task_verdicts.get(tid, "HALLUCINATED") if isinstance(task_verdicts, dict) else "HALLUCINATED"
+                print(f"    {tid}: {verdict}")
+        print()
+        print("Decision:")
+        print(f"  inspect:  {_inspect_command(run_id=run_id, cwd=cwd, config_path=config_path)}")
         print(f"  abort:    grind abort {run_id}")
         print(f"  findings: grind findings --run-id {run_id}")
 
@@ -974,7 +1021,7 @@ def _self_host_backend_probe(*, cwd: Path, config_path: Path, strict: bool, smok
     config = load_engine_config(config_path)
     reports: dict[str, object] = {}
     overall = VerificationOverallStatus.PASSED.value
-    for role in ("planner", "implementer", "checker", "adjudicator"):
+    for role in config.models.keys():
         request = VerificationRequest(
             backend=config.models[role].provider,
             role=role,
@@ -2098,6 +2145,12 @@ def main(argv: list[str] | None = None) -> int:
         else:
             for key, value in payload.items():
                 print(f"{key}: {value}")
+            # Surface session worktree path when active
+            wt_path = payload.get("run_worktree_path")
+            wt_branch = payload.get("run_branch")
+            wt_head = payload.get("run_head_sha")
+            if wt_path:
+                print(f"Workspace: {wt_path} (branch: {wt_branch}, head: {wt_head})")
         return 0
 
     if args.command == "findings":

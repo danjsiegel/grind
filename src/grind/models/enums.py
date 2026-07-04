@@ -9,6 +9,7 @@ class RunState(StrEnum):
     PLAN_REVIEW = "plan_review"
     PLAN_READY = "plan_ready"
     DOING = "doing"
+    SUPERVISING = "supervising"
     AWAITING_VALIDATION = "awaiting_validation"
     VALIDATING = "validating"
     SEMANTIC_AUDITING = "semantic_auditing"
@@ -66,6 +67,8 @@ class ModelRole(StrEnum):
     IMPLEMENTER = "implementer"
     CHECKER = "checker"
     ADJUDICATOR = "adjudicator"
+    SUPERVISOR = "supervisor"
+    ACTOR = "actor"
 
 
 class FindingSeverity(StrEnum):
@@ -185,6 +188,9 @@ class HoldType(StrEnum):
     MERGE_CONFLICT = "merge_conflict"
     SCOPE_OVERLAP = "scope_overlap"
     TASK_EXECUTION_FAILURE = "task_execution_failure"
+    # Session worktree holds (V9)
+    MAIN_DIVERGED = "main_diverged"
+    SUPERVISION_BLOCKED = "supervision_blocked"
 
 
 class WorktreeStatus(StrEnum):
