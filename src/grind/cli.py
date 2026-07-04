@@ -1633,7 +1633,20 @@ def main(argv: list[str] | None = None) -> int:
                 restore_checkpoint=args.restore_checkpoint,
             )
         except ValueError as error:
-            print(str(error), file=sys.stderr)
+            msg = str(error)
+            # Give a helpful message when someone calls resume on a terminal run.
+            if "run is not awaiting operator input:" in msg:
+                state = msg.split(":", 1)[-1].strip()
+                terminal_hint = {
+                    "completed": "grind debrief   (write session summary)",
+                    "failed": "grind inspect   (view artifacts)",
+                    "aborted": "grind run \"...\"  (start fresh)",
+                }
+                hint = terminal_hint.get(state, "grind status --run-id " + args.run_id)
+                print(f"run is already {state.upper()} — nothing to resume.", file=sys.stderr)
+                print(f"Next: {hint}", file=sys.stderr)
+            else:
+                print(msg, file=sys.stderr)
             return 2
 
         payload = {
@@ -1796,6 +1809,33 @@ def main(argv: list[str] | None = None) -> int:
         except ValueError as error:
             print(str(error), file=sys.stderr)
             return 2
+
+        # Terminal states have no hold — print a completion summary instead.
+        terminal_states = {"completed", "failed", "aborted"}
+        run_state = payload.get("state", "")
+        if run_state in terminal_states:
+            if args.json:
+                print(json.dumps(payload, indent=2))
+            else:
+                icon = "✓" if run_state == "completed" else "✗"
+                bar = "━" * 60
+                print(bar)
+                print(f"Run:    {payload['run_id']}")
+                print(f"State:  {run_state.upper()}  {icon}")
+                print()
+                print("This run has reached a terminal state — there is no active hold.")
+                print()
+                if run_state == "completed":
+                    print("Next:   grind debrief           (write session summary)")
+                    print("        grind session-bridge    (link AgentsView sessions)")
+                    print("        grind run \"...\"         (start a new run)")
+                elif run_state == "failed":
+                    print("Next:   grind inspect           (view artifacts)")
+                    print("        grind run \"...\"         (retry with a new run)")
+                else:
+                    print("Next:   grind run \"...\"         (start a new run)")
+                print(bar)
+            return 0
 
         if payload.get("hold_type") == "plan_review":
             payload["review_paths"] = _plan_review_paths(

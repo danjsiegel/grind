@@ -16,18 +16,31 @@ not call it done.
 
 - scaffolds a `.grind/` workspace inside a target repository
 - stores runs, tasks, stages, artifacts, validations, findings, checkpoints,
-  and operator actions in DuckDB
-- runs planner, implementer, checker, and adjudicator steps with resumable holds
+  and operator actions in DuckDB — with a full audit ledger
+- runs planner, implementer, checker, and adjudicator steps with resumable operator holds
 - supports Quack-aware state bootstrapping for shared multi-worker setups
+- sequential worktree fan-out: the planner can decompose work into non-overlapping
+  tasks, each implemented in its own git branch, merged back after all complete
+- structured operator gates with evidence-first hold briefs
+  (`plan_review`, `validation_blocked`, `scope_expansion`, `merge_conflict`, and others)
+- background runs with `grind run --background` and live log tailing
+- auto-retention and pruning of old terminal runs and artifacts
+- LanceDB-backed retrieval for context-aware planning
+- `grind survey`: run history analytics from the DuckDB ledger
+- `grind debrief`: session summary written to `.grind/sessions/`
+- `grind export-task`: portable markdown audit report for any run
+- `grind session-bridge`: correlates AgentsView agent sessions with grind runs
+- `grind worktrees`: shows worktree task execution status
 - keeps validation output and review artifacts instead of treating them as
   throwaway logs
 
 ## What it does not do yet
 
-- shared object-store artifact backends such as S3 or GCS
+- shared object-store artifact backends (S3, GCS) — local filesystem only
 - OpenTelemetry tracing and metrics
-- a plugin marketplace or a broad integration surface
-- automatic retention and pruning of ledger data and artifacts
+- a plugin or backend marketplace beyond the shipped GitHub CLI and Kilo CLI integrations
+- true parallel worktree execution (concurrent fan-out) — sequential only in v0.1
+- full invariant lifecycle enforcement — tables exist, enforcement logic is v0.2
 
 ---
 
@@ -66,7 +79,13 @@ those exact IDs exist in your install.
 ## Install
 
 ```bash
-uv sync --extra dev
+# From source (recommended during active development)
+uv sync --group dev
+uv run grind --version
+
+# Or install as a global tool
+uv tool install .
+grind --version
 ```
 
 If you are running `grind` from this source checkout against some other repository,
@@ -79,12 +98,6 @@ uv run --project /path/to/grind grind verify-backend --cwd /path/to/target-repo 
 uv run --project /path/to/grind grind run --cwd /path/to/target-repo "your objective here"
 ```
 
-Optional, for remote DuckDB transport experiments over Quack (preview; current upstream docs use `core_nightly`):
-
-```bash
-uv run python -c "import duckdb; conn=duckdb.connect(); conn.execute('INSTALL quack FROM core_nightly;'); conn.execute('LOAD quack;')"
-```
-
 ---
 
 ## Quick start
@@ -94,13 +107,13 @@ uv run python -c "import duckdb; conn=duckdb.connect(); conn.execute('INSTALL qu
 TARGET_REPO=/path/to/target-repo
 
 # 2. scaffold config + local storage directories + DuckDB schema in that repo
-grind init --cwd "$TARGET_REPO"
+uv run grind init --cwd "$TARGET_REPO"
 
 # 3. edit $TARGET_REPO/.grind/engine.yaml for your actual providers/models/agents
 
 # 4. verify backend readiness for that repo config
-grind verify-backend --cwd "$TARGET_REPO" --backend github_cli --role planner
-grind verify-backend --cwd "$TARGET_REPO" --backend kilo_cli --role checker
+uv run grind verify-backend --cwd "$TARGET_REPO" --backend github_cli --role planner
+uv run grind verify-backend --cwd "$TARGET_REPO" --backend kilo_cli --role checker
 
 # 5. create a stored run from an inline objective
 grind run --cwd "$TARGET_REPO" "Build the persistence layer and stop at plan review"
