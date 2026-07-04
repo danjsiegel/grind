@@ -919,6 +919,28 @@ class MinimalOrchestrator:
                                     iteration=iteration,
                                     decomposition=_decomposition,
                                 )
+                            elif self.config.parallelism.isolate_runs:
+                                worktree_path, branch = create_worktree(
+                                    cwd=self.cwd, run_id=run_id, task_id="work"
+                                )
+                                _logger.info(
+                                    "worktree_isolation  run=%s  branch=%s  path=%s",
+                                    run_id, branch, worktree_path,
+                                )
+                                try:
+                                    do_output = self._run_do_stage(
+                                        store=store,
+                                        run=run,
+                                        task=task,
+                                        iteration=iteration,
+                                        worktree_cwd=worktree_path,
+                                    )
+                                except Exception:
+                                    remove_worktree(cwd=self.cwd, worktree_path=worktree_path, delete_branch=True)
+                                    raise
+                                commit_worktree(worktree_path=worktree_path, message=f"grind: run {run_id}")
+                                merge_worktree_branch(cwd=self.cwd, branch=branch)
+                                remove_worktree(cwd=self.cwd, worktree_path=worktree_path, delete_branch=True)
                             else:
                                 do_output = self._run_do_stage(
                                     store=store,
@@ -2040,6 +2062,7 @@ class MinimalOrchestrator:
         run: Run,
         task: Task,
         iteration: int,
+        worktree_cwd: Path | None = None,
     ) -> DoStageResponsePayload:
         implementer = self._required_model("implementer")
         stage_id = _prefixed_id("stage")
@@ -2048,10 +2071,12 @@ class MinimalOrchestrator:
         output_artifact_id = _prefixed_id("artifact")
         approved_plan = self._load_approved_plan_text(store, run.run_id)
         policy_pack = self._policy_pack_for_run(run)
+        effective_cwd = worktree_cwd if worktree_cwd is not None else self.cwd
         prompt = self._do_prompt(
             objective=task.raw_input,
             approved_plan=approved_plan,
             safe_paths=policy_pack.safe_paths if policy_pack is not None else None,
+            repository_cwd=effective_cwd,
         )
         prompt_artifact = self.artifact_store.write_text(
             run_id=run.run_id,
@@ -2085,7 +2110,7 @@ class MinimalOrchestrator:
                 "invoke  run=%s  stage=doing  iteration=%d  provider=%s  model=%s",
                 run.run_id, iteration, implementer.provider, implementer.model,
             )
-            result = invoke_text_prompt(implementer, prompt=prompt, cwd=self.cwd, timeout_seconds=implementer.timeout_seconds)
+            result = invoke_text_prompt(implementer, prompt=prompt, cwd=effective_cwd, timeout_seconds=implementer.timeout_seconds)
             _logger.info("invoke  done  stage=doing  run=%s  iteration=%d", run.run_id, iteration)
             self._record_model_call(
                 store=store,
@@ -3561,11 +3586,13 @@ class MinimalOrchestrator:
         objective: str,
         approved_plan: str | None = None,
         safe_paths: list[str] | None = None,
+        repository_cwd: Path | None = None,
     ) -> str:
+        repo_path = repository_cwd if repository_cwd is not None else self.cwd
         lines = [
             "You are the do stage implementer for a grind run. Apply the approved plan in the workspace and return JSON only.",
             "",
-            f"Repository: {self.cwd}",
+            f"Repository: {repo_path}",
             f"Objective: {objective.strip()}",
         ]
         if approved_plan:

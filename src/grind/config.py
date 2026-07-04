@@ -115,6 +115,11 @@ class ParallelismConfig(BaseModel):
     scope_enforcement: Literal["advisory", "strict"] = "advisory"
     # When True, each worktree runs its acceptance_checks before merge.
     per_task_validation: bool = False
+    # When True, the non-decomposition do stage runs in a dedicated git worktree
+    # at .grind/worktrees/<run_id>/work. Requires the target repo to be a git
+    # repo. Enables multiple concurrent grind workers to operate without
+    # filesystem conflicts while sharing the same Quack-backed DuckDB ledger.
+    isolate_runs: bool = False
 
 
 def default_model_profiles() -> dict[str, ModelProfileConfig]:
