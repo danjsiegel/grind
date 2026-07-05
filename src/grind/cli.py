@@ -1558,7 +1558,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     verify_backend.add_argument(
         "--role",
-        choices=["planner", "implementer", "checker", "adjudicator"],
+        choices=["planner", "implementer", "checker", "adjudicator", "actor", "supervisor"],
     )
     verify_backend.add_argument("--model")
     verify_backend.add_argument("--agent")

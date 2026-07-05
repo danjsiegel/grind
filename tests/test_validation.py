@@ -94,7 +94,7 @@ def test_risky_validation_command_is_held_before_execution(tmp_path: Path, monke
     monkeypatch.setattr(
         MinimalOrchestrator,
         "_run_do_stage",
-        lambda self, *, store, run, task, iteration: DoStageResponsePayload(
+        lambda self, *, store, run, task, iteration, **kwargs: DoStageResponsePayload(
             touched_files=["src/grind/cli.py"],
             touched_symbols=[],
             validation_hints=[],
@@ -144,7 +144,7 @@ def test_do_stage_scope_violation_triggers_hold(tmp_path: Path, monkeypatch) -> 
     monkeypatch.setattr(
         MinimalOrchestrator,
         "_run_do_stage",
-        lambda self, *, store, run, task, iteration: DoStageResponsePayload(
+        lambda self, *, store, run, task, iteration, **kwargs: DoStageResponsePayload(
             touched_files=["scripts/dangerous.sh", "src/grind/cli.py"],
             touched_symbols=[],
             validation_hints=[],
@@ -186,7 +186,7 @@ def test_do_stage_within_safe_paths_does_not_hold(tmp_path: Path, monkeypatch) -
     monkeypatch.setattr(
         MinimalOrchestrator,
         "_run_do_stage",
-        lambda self, *, store, run, task, iteration: DoStageResponsePayload(
+        lambda self, *, store, run, task, iteration, **kwargs: DoStageResponsePayload(
             touched_files=["src/grind/cli.py", "tests/test_cli.py"],
             touched_symbols=[],
             validation_hints=[],
@@ -203,7 +203,7 @@ def test_do_stage_within_safe_paths_does_not_hold(tmp_path: Path, monkeypatch) -
     monkeypatch.setattr(
         MinimalOrchestrator,
         "_run_validation_review_cycle",
-        lambda self, *, store, run, task, iteration, observed_delta: ("passed", "stage_fake", []),
+        lambda self, *, store, run, task, iteration, observed_delta, **kwargs: ("passed", "stage_fake", []),
     )
     orchestrator = MinimalOrchestrator(cwd=tmp_path)
 

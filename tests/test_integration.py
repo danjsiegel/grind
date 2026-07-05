@@ -741,6 +741,14 @@ def test_concurrent_workers_in_separate_worktrees(tmp_path: Path) -> None:
     config_data = _yaml.safe_load(config_path.read_text(encoding="utf-8"))
     config_data["parallelism"] = {"isolate_runs": True}
     config_path.write_text(_yaml.safe_dump(config_data, sort_keys=False), encoding="utf-8")
+    # Patch the policy pack validation commands to use a trivially-passing command
+    # so the run can reach COMPLETED regardless of the working directory
+    # (session worktree vs main checkout).
+    policy_path = tmp_path / ".grind" / "policy" / "project.yaml"
+    policy_path.write_text(
+        'schema_ver: "1"\nvalidation_commands:\n  - command: "python3 -c pass"\n    risk: safe\n    timeout_seconds: 120\nsafe_paths: []\n',
+        encoding="utf-8",
+    )
 
     # --- 3. Minimal do-stage response (empty payload is valid) ---
     _do_response = json.dumps({
@@ -752,19 +760,48 @@ def test_concurrent_workers_in_separate_worktrees(tmp_path: Path) -> None:
         "artifact_refs": [],
     })
 
+    # Responses for the different stages that the orchestrator parses.
+    _semantic_audit_response = json.dumps({
+        "audit_id": "fake-audit",
+        "capability_level": "adequate",
+        "hard_fail": False,
+        "blocking_findings": [],
+        "advisory_findings": [],
+        "invariant_violations": [],
+        "dependency_impacts": [],
+        "unsupported_checks": [],
+        "artifact_refs": [],
+    })
+    _checker_response = json.dumps({"summary": "ok", "findings": []})
+    _adjudicator_response = json.dumps({"summary": "ok", "dispositions": []})
+
     def _fake_invoke(profile, *, prompt, cwd, timeout_seconds=300):
         is_do_stage = "do stage implementer" in prompt
+        is_semantic_audit = "semantic audit" in prompt.lower() or "difference surface" in prompt.lower()
+        is_checker = "checker" in prompt.lower() and "findings" in prompt.lower() and not is_semantic_audit
+        is_adjudicator = "adjudicator" in prompt.lower() or "dispositions" in prompt.lower()
         if is_do_stage:
-            # Write a uniquely-named sentinel file so each run's worktree has
-            # a distinct commit for git to merge (avoids "already up-to-date").
-            # Use the run_id (parent dir of the 'work' worktree) for uniqueness.
+            # Write a uniquely-named sentinel file so each run's session worktree
+            # has a distinct commit for git to merge (avoids "already up-to-date").
+            # With whole-run isolation, cwd is the session worktree path:
+            # .grind/worktrees/<run_id>/run → parent.name = <run_id>
             cwd_path = Path(cwd)
-            run_part = cwd_path.parent.name  # .grind/worktrees/<run_id>/work → <run_id>
+            run_part = cwd_path.parent.name  # .grind/worktrees/<run_id>/run → <run_id>
             unique_name = f"grind_output_{run_part}.py"
             (cwd_path / unique_name).write_text(f"# grind output {run_part}", encoding="utf-8")
+            stdout = _do_response
+        elif is_semantic_audit:
+            stdout = _semantic_audit_response
+        elif is_adjudicator:
+            stdout = _adjudicator_response
+        elif is_checker:
+            stdout = _checker_response
+        else:
+            # Planning and other stages: return a plan string (used as text, not JSON)
+            stdout = "Approved plan: add a file"
         return ModelInvocationResult(
             command=["fake-implementer"],
-            stdout='{"plan":"ship it"}' if not is_do_stage else _do_response,
+            stdout=stdout,
             stderr="",
             returncode=0,
         )
@@ -802,6 +839,9 @@ def test_concurrent_workers_in_separate_worktrees(tmp_path: Path) -> None:
     assert not errors, f"worker(s) raised: {errors}"
 
     # --- 5. Unfakeable verification: git log shows both merge commits ---
+    # With whole-run worktree isolation (isolate_runs=True), each run creates a
+    # session branch grind/<run_id>/run.  _finalize_run_worktree commits it with
+    # "grind: run <run_id>" and then merges it back into main.
     log_result = _sp.run(
         ["git", "log", "--oneline", "-10"],
         cwd=str(tmp_path), capture_output=True, text=True,
