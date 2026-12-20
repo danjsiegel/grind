@@ -1,3 +1,9 @@
+---
+name: status
+description: Show where the latest (or a given) grind run stands: state, hold, open findings, cost.
+argument-hint: "[run_id]"
+---
+
 # /grind:status
 
 Show the current state of the most recent grind run (or a specific run).
@@ -10,7 +16,7 @@ Show the current state of the most recent grind run (or a specific run).
 
 1. Run:
    ```
-   uv run grind status [--run-id <run_id>] --json
+   grind status [--run-id <run_id>] --json
    ```
 
 2. Parse and present as a structured summary:

@@ -150,7 +150,7 @@ safe_paths:
     monkeypatch.setattr(
         MinimalOrchestrator,
         "_run_do_stage",
-        lambda self, *, store, run, task, iteration: DoStageResponsePayload(
+        lambda self, *, store, run, task, iteration, **kwargs: DoStageResponsePayload(
             touched_files=["src/grind/cli.py"],
             touched_symbols=[],
             validation_hints=[],
@@ -167,7 +167,7 @@ safe_paths:
     monkeypatch.setattr(
         MinimalOrchestrator,
         "_run_semantic_audit_stage",
-        lambda self, *, store, run, task, iteration, observed_delta, validation_results: (_ for _ in ()).throw(RuntimeError("stop after validation selection")),
+        lambda self, *, store, run, task, iteration, observed_delta, validation_results, **kwargs: (_ for _ in ()).throw(RuntimeError("stop after validation selection")),
     )
 
     orchestrator = MinimalOrchestrator(cwd=tmp_path)

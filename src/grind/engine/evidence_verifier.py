@@ -69,18 +69,41 @@ def _verify_candidate(candidate: CandidateFindingForVerification, *, cwd: Path) 
     line_count: int | None = None
     resolved_path: Path | None = None
 
+    had_unicode_error = False
+    path_escaped = False
+
     if candidate.file_path:
         resolved_path = cwd / candidate.file_path
-        if resolved_path.exists() and resolved_path.is_file():
-            file_content = resolved_path.read_text(encoding="utf-8")
-            line_count = len(file_content.splitlines())
+        if not resolved_path.resolve().is_relative_to(cwd.resolve()):
             checks.append(
                 EvidenceCheckResult(
                     check="file_path",
-                    status=EvidenceVerificationStatus.VERIFIED,
-                    detail=f"Found file at {candidate.file_path}.",
+                    status=EvidenceVerificationStatus.UNVERIFIABLE,
+                    detail="File path escapes the repository root.",
                 )
             )
+            path_escaped = True
+        elif resolved_path.exists() and resolved_path.is_file():
+            try:
+                file_content = resolved_path.read_text(encoding="utf-8")
+                line_count = len(file_content.splitlines())
+                checks.append(
+                    EvidenceCheckResult(
+                        check="file_path",
+                        status=EvidenceVerificationStatus.VERIFIED,
+                        detail=f"Found file at {candidate.file_path}.",
+                    )
+                )
+            except UnicodeDecodeError:
+                file_content = None
+                had_unicode_error = True
+                checks.append(
+                    EvidenceCheckResult(
+                        check="file_path",
+                        status=EvidenceVerificationStatus.UNVERIFIABLE,
+                        detail="File is not UTF-8 text (binary or encoding error).",
+                    )
+                )
         else:
             checks.append(
                 EvidenceCheckResult(
@@ -98,7 +121,15 @@ def _verify_candidate(candidate: CandidateFindingForVerification, *, cwd: Path) 
             )
         )
 
-    if candidate.line_range:
+    if candidate.line_range and (had_unicode_error or path_escaped):
+        checks.append(
+            EvidenceCheckResult(
+                check="line_range",
+                status=EvidenceVerificationStatus.UNVERIFIABLE,
+                detail="Cannot validate line range because the cited file was not read.",
+            )
+        )
+    elif candidate.line_range:
         parsed_range = _parse_line_range(candidate.line_range)
         if parsed_range is None:
             checks.append(
@@ -109,13 +140,22 @@ def _verify_candidate(candidate: CandidateFindingForVerification, *, cwd: Path) 
                 )
             )
         elif line_count is None:
-            checks.append(
-                EvidenceCheckResult(
-                    check="line_range",
-                    status=EvidenceVerificationStatus.FAILED,
-                    detail="Cannot validate line range because the cited file is unavailable.",
+            if not candidate.file_path:
+                checks.append(
+                    EvidenceCheckResult(
+                        check="line_range",
+                        status=EvidenceVerificationStatus.UNVERIFIABLE,
+                        detail="Cannot validate line range because no file path was cited.",
+                    )
                 )
-            )
+            else:
+                checks.append(
+                    EvidenceCheckResult(
+                        check="line_range",
+                        status=EvidenceVerificationStatus.FAILED,
+                        detail="Cannot validate line range because the cited file is unavailable.",
+                    )
+                )
         else:
             start_line, end_line = parsed_range
             if start_line >= 1 and end_line >= start_line and end_line <= line_count:
@@ -143,15 +183,32 @@ def _verify_candidate(candidate: CandidateFindingForVerification, *, cwd: Path) 
             )
         )
 
-    if candidate.primary_symbol:
-        if file_content is None or resolved_path is None:
-            checks.append(
-                EvidenceCheckResult(
-                    check="primary_symbol",
-                    status=EvidenceVerificationStatus.FAILED,
-                    detail="Cannot validate symbol presence because the cited file is unavailable.",
-                )
+    if candidate.primary_symbol and (had_unicode_error or path_escaped):
+        checks.append(
+            EvidenceCheckResult(
+                check="primary_symbol",
+                status=EvidenceVerificationStatus.UNVERIFIABLE,
+                detail="Cannot validate symbol because the cited file was not read.",
             )
+        )
+    elif candidate.primary_symbol:
+        if file_content is None or resolved_path is None:
+            if not candidate.file_path:
+                checks.append(
+                    EvidenceCheckResult(
+                        check="primary_symbol",
+                        status=EvidenceVerificationStatus.UNVERIFIABLE,
+                        detail="Cannot validate symbol because no file path was cited.",
+                    )
+                )
+            else:
+                checks.append(
+                    EvidenceCheckResult(
+                        check="primary_symbol",
+                        status=EvidenceVerificationStatus.FAILED,
+                        detail="Cannot validate symbol presence because the cited file is unavailable.",
+                    )
+                )
         elif _symbol_exists(file_content, candidate.primary_symbol):
             checks.append(
                 EvidenceCheckResult(

@@ -1,3 +1,9 @@
+---
+name: debrief
+description: Write a grind session debrief for a run and link AgentsView sessions to it.
+argument-hint: "[run_id]"
+---
+
 # /grind:debrief
 
 Write a session debrief for the current or specified run and link AgentsView sessions.
@@ -10,18 +16,18 @@ Write a session debrief for the current or specified run and link AgentsView ses
 
 1. Get run status to confirm it is in a terminal or operator-held state:
    ```
-   uv run grind status [--run-id <run_id>] --json
+   grind status [--run-id <run_id>] --json
    ```
 
 2. Write the session debrief:
    ```
-   uv run grind debrief [--run-id <run_id>] --json
+   grind debrief [--run-id <run_id>] --json
    ```
    Show the path of the written session file.
 
 3. Link AgentsView sessions (if the AgentsView DuckDB mirror exists):
    ```
-   uv run grind session-bridge [--run-id <run_id>] --json
+   grind session-bridge [--run-id <run_id>] --json
    ```
    If it returns sessions: show them in a table (session id | agent | started_at | ended_at | tokens | outcome | health).
    If the mirror is not found: mention `agentsview duckdb push` to populate it.

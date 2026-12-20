@@ -1,3 +1,9 @@
+---
+name: session-bridge
+description: Link AgentsView agent sessions to a grind run's time window.
+argument-hint: "[run_id]"
+---
+
 # /grind:session-bridge
 
 Link AgentsView agent sessions to a grind run to show which sessions drove the work.
@@ -16,7 +22,7 @@ Link AgentsView agent sessions to a grind run to show which sessions drove the w
 
 2. Run the bridge:
    ```
-   uv run grind session-bridge [--run-id <run_id>] --json
+   grind session-bridge [--run-id <run_id>] --json
    ```
 
 3. If sessions found: present as a table:

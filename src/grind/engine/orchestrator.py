@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import secrets
 import socket
+import subprocess
 
 from pydantic import BaseModel, Field
 
@@ -19,7 +20,7 @@ _logger = logging.getLogger(__name__)
 from grind.artifacts import LocalArtifactStore
 from grind.config import ModelProfileConfig, default_engine_config_path, load_engine_config
 from grind.engine.checkpoints import capture_workspace_snapshot, restore_workspace_snapshot
-from grind.engine.difference_surface_builder import build_difference_surface
+from grind.engine.difference_surface_builder import build_difference_surface, strip_implementer_report
 from grind.engine.evidence_verifier import (
     CandidateFindingForVerification,
     EvidenceVerificationReport,
@@ -69,6 +70,7 @@ from grind.engine.worktrees import (
     cleanup_run_worktrees,
     commit_worktree,
     create_worktree,
+    get_head_sha,
     merge_worktree_branch,
     remove_worktree,
     worktree_branch,
@@ -311,6 +313,8 @@ class ActStageResponsePayload(BaseModel):
     triage: list[ActTriagePayload] = Field(default_factory=list)
     remaining_open_issues: list[str] = Field(default_factory=list)
     new_uncertainties: list[str] = Field(default_factory=list)
+    touched_files: list[str] = Field(default_factory=list)
+    touched_symbols: list[str] = Field(default_factory=list)
 
 
 class CheckerFindingPayload(BaseModel):
@@ -323,6 +327,10 @@ class CheckerFindingPayload(BaseModel):
     file_path: str | None = None
     primary_symbol: str | None = None
     line_range: str | None = None
+    # Which surface fact the finding rests on, e.g. "hunks:src/foo.py",
+    # "validation_delta.results[0]", "claim:c2".  A finding that cannot name
+    # one is opinion, not evidence.
+    surface_ref: str | None = None
 
 
 class CheckerResponsePayload(BaseModel):
@@ -462,6 +470,7 @@ class MinimalOrchestrator:
             worker_id=self.worker_id,
             hostname=socket.gethostname(),
             pid=os.getpid(),
+            role="orchestrator",
         )
         if store is None:
             with self._open_store() as worker_store:
@@ -804,15 +813,28 @@ class MinimalOrchestrator:
             task = tasks[-1]
             restored_checkpoint_id: str | None = None
             if restore_checkpoint:
+                # Use existing session worktree path for restore if available
+                _restore_cwd: Path | None = None
+                if run.run_worktree_path:
+                    _restore_wt = Path(run.run_worktree_path)
+                    if _restore_wt.exists():
+                        _restore_cwd = _restore_wt
                 restored_checkpoint_id = self._restore_checkpoint_in_store(
                     store=store,
                     run_id=run_id,
                     checkpoint_id=checkpoint_id,
+                    run_cwd=_restore_cwd,
                 )
             hold_transition = self._latest_hold_transition(store, run_id)
             resuming_from_plan_review = (
                 run.current_hold_type == HoldType.PLAN_REVIEW
                 or (hold_transition is None or hold_transition.from_state == RunState.PLAN_REVIEW)
+            )
+            
+            retrying_do_after_backend_hold = (
+                run.current_hold_type == HoldType.BACKEND_UNAVAILABLE
+                and hold_transition is not None
+                and hold_transition.from_state == RunState.DOING
             )
 
             def make_resume_outcome(
@@ -866,13 +888,60 @@ class MinimalOrchestrator:
                         except Exception:
                             _decomposition = None
 
-                    if resuming_from_plan_review:
+                    # --- Whole-run worktree isolation (M1.1) ---
+                    # Determine run_cwd: the working directory for all mutable stages.
+                    # When isolate_runs=True, each resume session operates on a dedicated
+                    # git worktree so concurrent runs cannot collide on validation,
+                    # checker, adjudicator, or Act stages.
+                    run_cwd: Path = self.cwd
+                    _session_run_branch: str | None = None
+                    _session_run_base_sha: str | None = None
+                    if self.config.parallelism.isolate_runs:
+                        if resuming_from_plan_review:
+                            # Fresh start: create the session worktree now.
+                            _session_base_sha = get_head_sha(cwd=self.cwd)
+                            _session_wt_path, _session_branch = create_worktree(
+                                cwd=self.cwd, run_id=run_id, task_id="run"
+                            )
+                            _logger.info(
+                                "session_worktree_created  run=%s  branch=%s  path=%s",
+                                run_id, _session_branch, _session_wt_path,
+                            )
+                            store.runs.set_session_worktree(
+                                run_id,
+                                run_worktree_path=str(_session_wt_path),
+                                run_branch=_session_branch,
+                                run_base_sha=_session_base_sha,
+                                run_head_sha=_session_base_sha,
+                            )
+                            run_cwd = _session_wt_path
+                            _session_run_branch = _session_branch
+                            _session_run_base_sha = _session_base_sha
+                        else:
+                            # Resuming from hold: re-attach to existing session worktree if present.
+                            _fresh_run = self._resolve_run(store, run_id)
+                            if _fresh_run.run_worktree_path:
+                                _existing_wt = Path(_fresh_run.run_worktree_path)
+                                if _existing_wt.exists():
+                                    run_cwd = _existing_wt
+                                    _session_run_branch = _fresh_run.run_branch
+                                    _session_run_base_sha = _fresh_run.run_base_sha
+                                    _logger.info(
+                                        "session_worktree_reattached  run=%s  branch=%s  path=%s",
+                                        run_id, _session_run_branch, run_cwd,
+                                    )
+
+                    if resuming_from_plan_review or retrying_do_after_backend_hold:
                         self._transition(
                             store=store,
                             run_id=run_id,
                             from_state=RunState.AWAITING_OPERATOR,
                             to_state=RunState.PLAN_READY,
-                            reason="operator approved plan review",
+                            reason=(
+                                "operator approved plan review"
+                                if resuming_from_plan_review
+                                else "operator resumed after backend_unavailable; retrying do stage"
+                            ),
                             operator_status=OperatorStatus.NONE,
                         )
                         self._transition(
@@ -910,43 +979,40 @@ class MinimalOrchestrator:
                                     operator_status=OperatorStatus.HOLD,
                                 )
 
+                        # _parallel_results: list of (item, DoStageResponsePayload, branch, exec_id)
+                        # populated by _run_do_stage_parallel_branches; used for supervision.
+                        _parallel_results: list[tuple] = []
+
                         try:
-                            if _decomposition:
+                            if _decomposition and self.config.parallelism.enabled and self.config.parallelism.max_workers > 1 and self.config.parallelism.parallel_mode == "branch_isolation":
+                                do_output, _parallel_results = self._run_do_stage_parallel_branches(
+                                    store=store,
+                                    run=run,
+                                    task=task,
+                                    iteration=iteration,
+                                    decomposition=_decomposition,
+                                    run_cwd=run_cwd,
+                                    run_branch=_session_run_branch,
+                                )
+                            elif _decomposition:
                                 do_output = self._run_do_stage_sequential_worktrees(
                                     store=store,
                                     run=run,
                                     task=task,
                                     iteration=iteration,
                                     decomposition=_decomposition,
+                                    base_cwd=run_cwd,
+                                    base_branch=_session_run_branch,
                                 )
-                            elif self.config.parallelism.isolate_runs:
-                                worktree_path, branch = create_worktree(
-                                    cwd=self.cwd, run_id=run_id, task_id="work"
-                                )
-                                _logger.info(
-                                    "worktree_isolation  run=%s  branch=%s  path=%s",
-                                    run_id, branch, worktree_path,
-                                )
-                                try:
-                                    do_output = self._run_do_stage(
-                                        store=store,
-                                        run=run,
-                                        task=task,
-                                        iteration=iteration,
-                                        worktree_cwd=worktree_path,
-                                    )
-                                except Exception:
-                                    remove_worktree(cwd=self.cwd, worktree_path=worktree_path, delete_branch=True)
-                                    raise
-                                commit_worktree(worktree_path=worktree_path, message=f"grind: run {run_id}")
-                                merge_worktree_branch(cwd=self.cwd, branch=branch)
-                                remove_worktree(cwd=self.cwd, worktree_path=worktree_path, delete_branch=True)
                             else:
+                                # Single-task Do: run in run_cwd (session worktree when isolate_runs=True,
+                                # otherwise self.cwd). No sub-worktree creation needed.
                                 do_output = self._run_do_stage(
                                     store=store,
                                     run=run,
                                     task=task,
                                     iteration=iteration,
+                                    worktree_cwd=run_cwd if run_cwd != self.cwd else None,
                                 )
                         except WorktreeMergeConflictError as merge_error:
                             self._transition(
@@ -969,6 +1035,12 @@ class MinimalOrchestrator:
                                 operator_status=OperatorStatus.HOLD,
                             )
                         except ValueError as error:
+                            if self._hold_on_backend_failure(store=store, run_id=run_id, task=task, from_state=RunState.DOING, error=error):
+                                return make_resume_outcome(
+                                    validation_stage_id="",
+                                    final_state=RunState.AWAITING_OPERATOR,
+                                    operator_status=OperatorStatus.HOLD,
+                                )
                             self._transition(
                                 store=store,
                                 run_id=run_id,
@@ -1013,13 +1085,40 @@ class MinimalOrchestrator:
                                 operator_status=OperatorStatus.HOLD,
                             )
 
-                        self._transition(
-                            store=store,
-                            run_id=run_id,
-                            from_state=RunState.DOING,
-                            to_state=RunState.AWAITING_VALIDATION,
-                            reason=f"do stage completed with {len(do_output.touched_files)} touched files",
-                        )
+                        # Wire supervision stage when parallel branches were used
+                        # and supervision is enabled.
+                        if _parallel_results and self.config.supervision.enabled:
+                            self._transition(
+                                store=store,
+                                run_id=run_id,
+                                from_state=RunState.DOING,
+                                to_state=RunState.SUPERVISING,
+                                reason=f"do stage completed with {len(do_output.touched_files)} touched files; entering supervision",
+                            )
+                            supervision_result = self._run_supervision_stage(
+                                store=store,
+                                run=run,
+                                task=task,
+                                iteration=iteration,
+                                parallel_results=_parallel_results,
+                                run_cwd=run_cwd if run_cwd != self.cwd else None,
+                                run_branch=_session_run_branch,
+                            )
+                            if supervision_result == "fail":
+                                store.tasks.update_status(task.task_id, status=TaskStatus.IN_PROGRESS.value)
+                                return make_resume_outcome(
+                                    validation_stage_id="",
+                                    final_state=RunState.AWAITING_OPERATOR,
+                                    operator_status=OperatorStatus.HOLD,
+                                )
+                        else:
+                            self._transition(
+                                store=store,
+                                run_id=run_id,
+                                from_state=RunState.DOING,
+                                to_state=RunState.AWAITING_VALIDATION,
+                                reason=f"do stage completed with {len(do_output.touched_files)} touched files",
+                            )
                         observed_delta = self._observed_delta_from_do_output(do_output)
                     else:
                         self._transition(
@@ -1048,6 +1147,7 @@ class MinimalOrchestrator:
                             task=task,
                             iteration=iteration,
                             observed_delta=observed_delta,
+                            run_cwd=run_cwd if run_cwd != self.cwd else None,
                         )
                         if cycle_status == "hold":
                             return make_resume_outcome(
@@ -1065,6 +1165,43 @@ class MinimalOrchestrator:
                                 operator_status=OperatorStatus.NONE,
                             )
                             store.tasks.update_status(task.task_id, status=TaskStatus.COMPLETED.value)
+                            # Finalize session worktree: merge into main and cleanup.
+                            if run_cwd != self.cwd and _session_run_branch and _session_run_base_sha:
+                                try:
+                                    finalize_result = self._finalize_run_worktree(
+                                        store=store,
+                                        run_id=run_id,
+                                        run_cwd=run_cwd,
+                                        run_branch=_session_run_branch,
+                                        run_base_sha=_session_run_base_sha,
+                                    )
+                                    if finalize_result == "diverged":
+                                        store.tasks.update_status(task.task_id, status=TaskStatus.IN_PROGRESS.value)
+                                        return make_resume_outcome(
+                                            validation_stage_id=validation_stage_id,
+                                            final_state=RunState.AWAITING_OPERATOR,
+                                            operator_status=OperatorStatus.HOLD,
+                                        )
+                                except WorktreeMergeConflictError as finalize_merge_error:
+                                    self._transition(
+                                        store=store,
+                                        run_id=run_id,
+                                        from_state=RunState.COMPLETED,
+                                        to_state=RunState.AWAITING_OPERATOR,
+                                        reason=f"{HoldType.MERGE_CONFLICT.value}: {finalize_merge_error}",
+                                        operator_status=OperatorStatus.HOLD,
+                                        hold_type=HoldType.MERGE_CONFLICT,
+                                        hold_context={
+                                            "branch": finalize_merge_error.branch,
+                                            "conflicts": finalize_merge_error.conflicts,
+                                        },
+                                    )
+                                    store.tasks.update_status(task.task_id, status=TaskStatus.IN_PROGRESS.value)
+                                    return make_resume_outcome(
+                                        validation_stage_id=validation_stage_id,
+                                        final_state=RunState.AWAITING_OPERATOR,
+                                        operator_status=OperatorStatus.HOLD,
+                                    )
                             return make_resume_outcome(
                                 validation_stage_id=validation_stage_id,
                                 final_state=RunState.COMPLETED,
@@ -1095,6 +1232,29 @@ class MinimalOrchestrator:
                                     "iteration": iteration,
                                     "stable_ids": sorted(actionable_ids),
                                 },
+                            )
+                            store.tasks.update_status(task.task_id, status=TaskStatus.IN_PROGRESS.value)
+                            return make_resume_outcome(
+                                validation_stage_id=validation_stage_id,
+                                final_state=RunState.AWAITING_OPERATOR,
+                                operator_status=OperatorStatus.HOLD,
+                            )
+
+                        drift = self._finding_trail(store=store, run_id=run_id, through_iteration=iteration)
+                        _max_drift = self.config.execution.max_finding_drift
+                        if _max_drift is not None and int(drift.get("drift_streak", 0)) >= _max_drift:
+                            self._transition(
+                                store=store,
+                                run_id=run_id,
+                                from_state=RunState.CHECK_FAILED,
+                                to_state=RunState.AWAITING_OPERATOR,
+                                reason=(
+                                    f"{HoldType.FINDING_DRIFT.value}: {drift['drift_streak']} consecutive fix cycles produced new "
+                                    f"findings while {len(drift['root_open'])} root finding(s) remain open"
+                                ),
+                                operator_status=OperatorStatus.HOLD,
+                                hold_type=HoldType.FINDING_DRIFT,
+                                hold_context={"iteration": iteration, **drift},
                             )
                             store.tasks.update_status(task.task_id, status=TaskStatus.IN_PROGRESS.value)
                             return make_resume_outcome(
@@ -1181,6 +1341,7 @@ class MinimalOrchestrator:
                             task_id=task.task_id,
                             stage_id=act_stage_id,
                             iteration=iteration,
+                            run_cwd=run_cwd if run_cwd != self.cwd else None,
                         )
                         self._transition(
                             store=store,
@@ -1197,8 +1358,15 @@ class MinimalOrchestrator:
                                 stage_id=act_stage_id,
                                 iteration=iteration,
                                 findings=actionable_findings,
+                                run_cwd=run_cwd if run_cwd != self.cwd else None,
                             )
                         except ValueError as error:
+                            if self._hold_on_backend_failure(store=store, run_id=run_id, task=task, from_state=RunState.ACTING, error=error):
+                                return make_resume_outcome(
+                                    validation_stage_id=validation_stage_id,
+                                    final_state=RunState.AWAITING_OPERATOR,
+                                    operator_status=OperatorStatus.HOLD,
+                                )
                             self._transition(
                                 store=store,
                                 run_id=run_id,
@@ -1285,6 +1453,9 @@ class MinimalOrchestrator:
                 "checkpoint_count": len(checkpoints),
                 "latest_checkpoint_id": checkpoints[-1].checkpoint_id if checkpoints else None,
                 "updated_at": run.updated_at.isoformat(),
+                "run_worktree_path": run.run_worktree_path,
+                "run_branch": run.run_branch,
+                "run_head_sha": run.run_head_sha,
             }
 
     def report(self, *, run_id: str | None = None) -> dict[str, object]:
@@ -1938,6 +2109,8 @@ class MinimalOrchestrator:
         task: Task,
         iteration: int,
         decomposition: TaskDecompositionPayload,
+        base_cwd: Path | None = None,
+        base_branch: str | None = None,
     ) -> DoStageResponsePayload:
         """Sequential worktree fan-out: one worktree per task, merged in sequence.
 
@@ -1946,7 +2119,14 @@ class MinimalOrchestrator:
         complete, branches are merged back into HEAD in sequence.  Worktrees are
         cleaned up on success.  On merge conflict, WorktreeMergeConflictError is
         raised and the caller is responsible for the hold.
+
+        base_cwd: the session worktree path (when whole-run isolation is active),
+            or self.cwd (for non-isolated runs). Sub-task worktrees are created
+            relative to base_cwd.
+        base_branch: the session branch to start sub-task branches from (when
+            whole-run isolation is active), or None to start from HEAD.
         """
+        effective_base_cwd = base_cwd if base_cwd is not None else self.cwd
         all_touched: list[str] = []
         all_symbols: list[str] = []
         all_claims: list = []
@@ -1960,9 +2140,10 @@ class MinimalOrchestrator:
         for item in task_items:
             execution_id = _prefixed_id("exec")
             wt_path, branch = create_worktree(
-                cwd=self.cwd,
+                cwd=effective_base_cwd,
                 run_id=run.run_id,
                 task_id=item.task_id,
+                start_point=base_branch,
             )
             exec_record = TaskExecution(
                 execution_id=execution_id,
@@ -1999,7 +2180,7 @@ class MinimalOrchestrator:
             )
             try:
                 # Run implementer with worktree as cwd so it operates in the branch.
-                import grind.providers as _providers_mod
+                import grind.providers as _providers_mod  # noqa: PLC0415
                 result = _providers_mod.invoke_text_prompt(
                     implementer,
                     prompt=prompt,
@@ -2013,7 +2194,7 @@ class MinimalOrchestrator:
                 store.task_executions.mark_failed(execution_id, error=str(exc))
                 # Clean up remaining worktrees before surfacing the error.
                 for _, remaining_path, _ in created_worktrees[idx:]:
-                    remove_worktree(cwd=self.cwd, worktree_path=Path(remaining_path), delete_branch=True)
+                    remove_worktree(cwd=effective_base_cwd, worktree_path=Path(remaining_path), delete_branch=True)
                 raise ValueError(
                     f"worktree task {item.task_id!r} implementer failed: {exc}"
                 ) from exc
@@ -2032,14 +2213,14 @@ class MinimalOrchestrator:
                 run.run_id, item.task_id, len(payload.touched_files),
             )
 
-        # 3. Sequential merge — each branch into HEAD.
+        # 3. Sequential merge — each branch into the session branch (or HEAD).
         for _, _, branch in created_worktrees:
             _logger.info("worktree_merge  run=%s  branch=%s", run.run_id, branch)
-            merge_worktree_branch(cwd=self.cwd, branch=branch)
+            merge_worktree_branch(cwd=effective_base_cwd, branch=branch)
 
         # 4. Cleanup worktrees and branches after successful merge.
         for _, wt_path_str, _ in created_worktrees:
-            remove_worktree(cwd=self.cwd, worktree_path=Path(wt_path_str), delete_branch=True)
+            remove_worktree(cwd=effective_base_cwd, worktree_path=Path(wt_path_str), delete_branch=True)
 
         _logger.info(
             "worktree_fanout_complete  run=%s  tasks=%d  total_files=%d",
@@ -2054,6 +2235,170 @@ class MinimalOrchestrator:
             open_uncertainties=[],
             artifact_refs=[],
         )
+
+    def _run_do_stage_parallel_branches(
+        self,
+        *,
+        store: object,
+        run: Run,
+        task: Task,
+        iteration: int,
+        decomposition: TaskDecompositionPayload,
+        run_cwd: Path | None = None,
+        run_branch: str | None = None,
+    ) -> tuple[DoStageResponsePayload, list[tuple]]:
+        """Parallel branch-isolation Do: concurrent model invocations, serial git merge.
+
+        Each task executor gets its own linked git worktree branched from the
+        session branch (run_branch or HEAD). Model invocations run concurrently in
+        threads. DB writes are serialized via a lock. After all executors complete,
+        the orchestrator merges task branches serially into the session branch.
+
+        Returns (aggregated DoStageResponsePayload, parallel_results).
+        parallel_results is a list of (item, payload, branch, execution_id) tuples
+        used by _run_supervision_stage.
+        """
+        import threading
+
+        effective_base_cwd = run_cwd if run_cwd is not None else self.cwd
+        task_items = decomposition.tasks
+        policy_pack = self._policy_pack_for_run(run)
+        implementer = self._required_model("implementer")
+
+        # Results and error collections, protected by db_lock.
+        db_lock = threading.Lock()
+        success_results: list[tuple] = []  # (item, DoStageResponsePayload, branch, execution_id)
+        error_results: list[tuple[str, Exception]] = []  # (task_id, exception)
+
+        # Pre-create all worktrees and execution records before spawning threads.
+        created: list[tuple] = []  # (item, execution_id, wt_path, branch)
+        for item in task_items:
+            execution_id = _prefixed_id("exec")
+            wt_path, branch = create_worktree(
+                cwd=effective_base_cwd,
+                run_id=run.run_id,
+                task_id=item.task_id,
+                start_point=run_branch,
+            )
+            exec_record = TaskExecution(
+                execution_id=execution_id,
+                task_id=task.task_id,
+                run_id=run.run_id,
+                worktree_path=str(wt_path),
+                branch=branch,
+                status=TaskExecutionStatus.PENDING,
+            )
+            with db_lock:
+                store.task_executions.create(exec_record)
+            created.append((item, execution_id, wt_path, branch))
+            _logger.info(
+                "parallel_worktree_created  run=%s  task=%s  branch=%s  path=%s",
+                run.run_id, item.task_id, branch, wt_path,
+            )
+
+        def _executor(item: object, execution_id: str, wt_path: Path, branch: str) -> None:
+            task_id = getattr(item, "task_id", str(item))
+            try:
+                # Register child worker
+                child_worker = Worker(
+                    worker_id=_prefixed_id("worker"),
+                    hostname=__import__("socket").gethostname(),
+                    pid=__import__("os").getpid(),
+                    parent_worker_id=self.worker_id,
+                    role="implementer",
+                )
+                with db_lock:
+                    store.workers.register(child_worker)
+                    store.task_executions.mark_running(execution_id)
+
+                prompt = self._do_prompt(
+                    objective=getattr(item, "objective", str(item)),
+                    approved_plan=None,
+                    safe_paths=getattr(item, "scope", None) or (policy_pack.safe_paths if policy_pack else None),
+                )
+                _logger.info(
+                    "invoke  run=%s  stage=doing(parallel)  task=%s  provider=%s  model=%s",
+                    run.run_id, task_id, implementer.provider, implementer.model,
+                )
+                import grind.providers as _providers_mod  # noqa: PLC0415
+                result = _providers_mod.invoke_text_prompt(
+                    implementer,
+                    prompt=prompt,
+                    cwd=wt_path,
+                    timeout_seconds=implementer.timeout_seconds,
+                )
+                payload = DoStageResponsePayload.model_validate(extract_json_output(result.stdout))
+
+                # Commit the worktree
+                commit_msg = f"grind: task {task_id} — {getattr(item, 'title', task_id)}"
+                commit_worktree(worktree_path=wt_path, message=commit_msg)
+
+                with db_lock:
+                    store.task_executions.mark_completed(execution_id)
+                    success_results.append((item, payload, branch, execution_id))
+
+                _logger.info(
+                    "parallel_worktree_committed  run=%s  task=%s  files=%d",
+                    run.run_id, task_id, len(payload.touched_files),
+                )
+            except Exception as exc:
+                _logger.warning("parallel_executor_failed  run=%s  task=%s  error=%s", run.run_id, task_id, exc)
+                with db_lock:
+                    store.task_executions.mark_failed(execution_id, error=str(exc))
+                    error_results.append((task_id, exc))
+
+        # Spawn all executor threads and wait for completion.
+        threads = [
+            threading.Thread(target=_executor, args=(item, exec_id, wt_path, branch), daemon=True)
+            for item, exec_id, wt_path, branch in created
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        if error_results:
+            # Cleanup all remaining worktrees, then signal TASK_EXECUTION_FAILURE.
+            for item, _, wt_path, _ in created:
+                try:
+                    remove_worktree(cwd=effective_base_cwd, worktree_path=wt_path, delete_branch=True)
+                except Exception:
+                    pass
+            failed_ids = [tid for tid, _ in error_results]
+            raise ValueError(f"task_execution_failure: tasks {failed_ids} failed during parallel Do")
+
+        # Serial merge of task branches into session branch.
+        for item, payload, branch, exec_id in success_results:
+            task_id = getattr(item, "task_id", str(item))
+            _logger.info("parallel_worktree_merge  run=%s  branch=%s", run.run_id, branch)
+            merge_worktree_branch(cwd=effective_base_cwd, branch=branch)
+
+        # Cleanup task worktrees after merge.
+        for item, exec_id, wt_path, branch in created:
+            remove_worktree(cwd=effective_base_cwd, worktree_path=wt_path, delete_branch=True)
+
+        all_touched: list[str] = []
+        all_symbols: list[str] = []
+        all_claims: list = []
+        for _, payload, _, _ in success_results:
+            all_touched.extend(payload.touched_files)
+            all_symbols.extend(payload.touched_symbols)
+            all_claims.extend(payload.claims_made)
+
+        _logger.info(
+            "parallel_fanout_complete  run=%s  tasks=%d  total_files=%d",
+            run.run_id, len(task_items), len(all_touched),
+        )
+
+        aggregated = DoStageResponsePayload(
+            touched_files=list(dict.fromkeys(all_touched)),
+            touched_symbols=list(dict.fromkeys(all_symbols)),
+            validation_hints=[],
+            claims_made=all_claims,
+            open_uncertainties=[],
+            artifact_refs=[],
+        )
+        return aggregated, success_results
 
     def _run_do_stage(
         self,
@@ -2173,8 +2518,9 @@ class MinimalOrchestrator:
         stage_id: str,
         iteration: int,
         findings: list[Finding],
+        run_cwd: Path | None = None,
     ) -> ActStageResponsePayload:
-        implementer = self._required_model("implementer")
+        actor = self._required_model("actor")
         prompt_artifact_id = _prefixed_id("artifact")
         response_artifact_id = _prefixed_id("artifact")
         output_artifact_id = _prefixed_id("artifact")
@@ -2183,6 +2529,7 @@ class MinimalOrchestrator:
             objective=task.raw_input,
             findings=findings,
             safe_paths=policy_pack.safe_paths if policy_pack is not None else None,
+            finding_trail=self._finding_trail(store=store, run_id=run.run_id, through_iteration=iteration),
         )
         prompt_artifact = self.artifact_store.write_text(
             run_id=run.run_id,
@@ -2190,7 +2537,7 @@ class MinimalOrchestrator:
             artifact_type="act_prompt",
             content=prompt,
             suffix=".md",
-            metadata={"stage_name": "acting", "role": ModelRole.IMPLEMENTER.value},
+            metadata={"stage_name": "acting", "role": ModelRole.ACTOR.value},
         )
         stage = Stage(
             stage_id=stage_id,
@@ -2198,11 +2545,11 @@ class MinimalOrchestrator:
             task_id=task.task_id,
             stage_name="acting",
             status=StageStatus.RUNNING,
-            model_role=ModelRole.IMPLEMENTER,
-            model_name=implementer.model,
-            provider=implementer.provider,
-            runtime_agent=implementer.agent,
-            runtime_variant=implementer.variant,
+            model_role=ModelRole.ACTOR,
+            model_name=actor.model,
+            provider=actor.provider,
+            runtime_agent=actor.agent,
+            runtime_variant=actor.variant,
             prompt_artifact_id=prompt_artifact_id,
             response_artifact_id=response_artifact_id,
             output_artifact_id=output_artifact_id,
@@ -2212,13 +2559,13 @@ class MinimalOrchestrator:
         store.stages.create(stage)
 
         try:
-            result = invoke_text_prompt(implementer, prompt=prompt, cwd=self.cwd, timeout_seconds=implementer.timeout_seconds)
+            result = invoke_text_prompt(actor, prompt=prompt, cwd=run_cwd if run_cwd is not None else self.cwd, timeout_seconds=actor.timeout_seconds)
             self._record_model_call(
                 store=store,
                 run_id=run.run_id,
                 stage=stage,
-                profile=implementer,
-                role=ModelRole.IMPLEMENTER,
+                profile=actor,
+                role=ModelRole.ACTOR,
                 result=result,
                 status="completed",
             )
@@ -2229,7 +2576,7 @@ class MinimalOrchestrator:
                 artifact_type="act_response",
                 content=result.stdout + "\n",
                 suffix=".json",
-                metadata={"stage_name": "acting", "provider": implementer.provider, "model": implementer.model},
+                metadata={"stage_name": "acting", "provider": actor.provider, "model": actor.model},
             )
             payload = ActStageResponsePayload.model_validate(extract_json_output(result.stdout))
             output_artifact = self.artifact_store.write_json(
@@ -2254,14 +2601,251 @@ class MinimalOrchestrator:
                     store=store,
                     run_id=run.run_id,
                     stage=stage,
-                    profile=implementer,
-                    role=ModelRole.IMPLEMENTER,
+                    profile=actor,
+                    role=ModelRole.ACTOR,
                     result=error.result,
                     status="failed",
                     error_reason=str(error),
                 )
             store.stages.complete(stage_id, status=StageStatus.FAILED.value, summary=str(error))
             raise ValueError(f"act stage failed: {error}") from error
+
+    def _finalize_run_worktree(
+        self,
+        *,
+        store: object,
+        run_id: str,
+        run_cwd: Path,
+        run_branch: str,
+        run_base_sha: str,
+    ) -> str:
+        """Merge the session worktree branch into main and remove the worktree.
+
+        Before merging, checks whether main has moved since the run started.
+        If main diverged (run_base_sha is no longer an ancestor of main HEAD),
+        holds the run with MAIN_DIVERGED and returns "diverged".
+
+        On successful merge, clears session worktree state from the DB and
+        returns "merged".
+        """
+        import subprocess as _subprocess
+        # Divergence check: is run_base_sha still an ancestor of main HEAD?
+        ancestor_check = _subprocess.run(
+            ["git", "merge-base", "--is-ancestor", run_base_sha, "HEAD"],
+            cwd=str(self.cwd),
+            capture_output=True,
+        )
+        if ancestor_check.returncode != 0:
+            # main has moved — collect diverging commits for context
+            log_result = _subprocess.run(
+                ["git", "log", "--oneline", f"{run_base_sha}..HEAD"],
+                cwd=str(self.cwd),
+                capture_output=True,
+                text=True,
+            )
+            diverging_commits = [
+                line.strip() for line in log_result.stdout.splitlines() if line.strip()
+            ]
+            self._transition(
+                store=store,
+                run_id=run_id,
+                from_state=RunState.COMPLETED,
+                to_state=RunState.AWAITING_OPERATOR,
+                reason=f"{HoldType.MAIN_DIVERGED.value}: main has moved since run started",
+                operator_status=OperatorStatus.HOLD,
+                hold_type=HoldType.MAIN_DIVERGED,
+                hold_context={
+                    "run_worktree_path": str(run_cwd),
+                    "run_branch": run_branch,
+                    "run_base_sha": run_base_sha,
+                    "diverging_commits": diverging_commits[:20],
+                },
+            )
+            return "diverged"
+
+        # Commit any uncommitted changes in the session worktree before merging.
+        # The Do/Act stages write files directly to run_cwd without committing them;
+        # we commit here so merge_worktree_branch can include them.
+        commit_worktree(worktree_path=run_cwd, message=f"grind: run {run_id}")
+
+        # Merge the session branch into main
+        merge_worktree_branch(cwd=self.cwd, branch=run_branch)
+        # Remove worktree and branch
+        remove_worktree(cwd=self.cwd, worktree_path=run_cwd, delete_branch=True)
+        # Clear session worktree state in DB
+        store.runs.set_session_worktree(
+            run_id,
+            run_worktree_path=None,
+            run_branch=None,
+            run_base_sha=None,
+            run_head_sha=None,
+        )
+        _logger.info("session_worktree_finalized  run=%s  branch=%s", run_id, run_branch)
+        return "merged"
+
+    def _run_supervision_stage(
+        self,
+        *,
+        store: object,
+        run: Run,
+        task: Task,
+        iteration: int,
+        parallel_results: list[tuple],
+        run_cwd: Path | None = None,
+        run_branch: str | None = None,
+    ) -> str:
+        """Per-task hallucination detection after parallel Do.
+
+        parallel_results is a list of (item, DoStageResponsePayload, branch_name, execution_id) tuples.
+
+        Returns "pass" when all verdicts are CONFIRMED/SCOPE_LEAK/PARTIAL, or
+        "fail" when any task is HALLUCINATED and hard_fail_on_hallucination=True.
+        """
+        if not self.config.supervision.enabled:
+            # Skip supervision entirely — zero behavior change.
+            self._transition(
+                store=store,
+                run_id=run.run_id,
+                from_state=RunState.SUPERVISING,
+                to_state=RunState.AWAITING_VALIDATION,
+                reason="supervision disabled; skipping to validation",
+            )
+            return "pass"
+
+        import subprocess as _subprocess
+
+        effective_cwd = run_cwd if run_cwd is not None else self.cwd
+        session_branch = run_branch or "HEAD"
+
+        task_verdicts: dict[str, str] = {}
+        hallucinating_ids: list[str] = []
+        supervision_report: dict[str, object] = {
+            "run_id": run.run_id,
+            "task_verdicts": {},
+            "overall": "pending",
+        }
+
+        for item, payload, branch, execution_id in parallel_results:
+            task_id = getattr(item, "task_id", str(item))
+            claimed_files = set(payload.touched_files)
+
+            # Compute actual diff: git diff session_branch..task_branch
+            diff_result = _subprocess.run(
+                ["git", "diff", "--name-only", f"{session_branch}..{branch}"],
+                cwd=str(effective_cwd),
+                capture_output=True,
+                text=True,
+            )
+            actual_files = {
+                line.strip()
+                for line in diff_result.stdout.splitlines()
+                if line.strip()
+            }
+
+            # Compute full diff text for the artifact
+            full_diff_result = _subprocess.run(
+                ["git", "diff", f"{session_branch}..{branch}"],
+                cwd=str(effective_cwd),
+                capture_output=True,
+                text=True,
+            )
+            diff_text = full_diff_result.stdout or "(no diff)"
+
+            # Store supervision diff artifact
+            diff_artifact = self.artifact_store.write_text(
+                run_id=run.run_id,
+                artifact_id=_prefixed_id("artifact"),
+                artifact_type="task_supervision_diff",
+                content=diff_text,
+                suffix=".diff",
+                metadata={
+                    "task_id": task_id,
+                    "branch": branch,
+                    "session_branch": session_branch,
+                },
+            )
+            store.artifacts.create(diff_artifact)
+
+            # Update task_execution with supervision_diff_artifact_id
+            try:
+                store.task_executions.set_supervision_diff_artifact_id(
+                    execution_id, diff_artifact.artifact_id
+                )
+            except Exception:
+                pass  # supervision artifact linking is best-effort
+
+            # Determine verdict
+            scope_paths = getattr(item, "scope", None) or []
+            scope_set = set(scope_paths)
+
+            if not claimed_files and not actual_files:
+                verdict = "CONFIRMED"
+            elif claimed_files and actual_files:
+                overlap = claimed_files & actual_files
+                miss_rate = (len(claimed_files) - len(overlap)) / len(claimed_files) if claimed_files else 0
+                if miss_rate > 0.80:
+                    verdict = "HALLUCINATED"
+                elif scope_set and (actual_files - scope_set):
+                    verdict = "SCOPE_LEAK"
+                elif overlap == claimed_files:
+                    verdict = "CONFIRMED"
+                else:
+                    verdict = "PARTIAL"
+            elif claimed_files and not actual_files:
+                verdict = "HALLUCINATED"
+            else:
+                # actual_files but no claimed_files — scope leak or unclaimed work
+                verdict = "SCOPE_LEAK"
+
+            task_verdicts[task_id] = verdict
+            _logger.info(
+                "supervision_verdict  run=%s  task=%s  verdict=%s  claimed=%d  actual=%d",
+                run.run_id, task_id, verdict, len(claimed_files), len(actual_files),
+            )
+
+            if verdict == "HALLUCINATED":
+                hallucinating_ids.append(task_id)
+
+        supervision_report["task_verdicts"] = task_verdicts
+        overall = "fail" if hallucinating_ids else "pass"
+        supervision_report["overall"] = overall
+        supervision_report["hallucinating_task_ids"] = hallucinating_ids
+
+        # Store supervision report artifact
+        report_artifact = self.artifact_store.write_json(
+            run_id=run.run_id,
+            artifact_id=_prefixed_id("artifact"),
+            artifact_type="supervision_report",
+            payload=supervision_report,
+            metadata={"stage": "supervising", "iteration": iteration},
+        )
+        store.artifacts.create(report_artifact)
+
+        if hallucinating_ids and self.config.supervision.hard_fail_on_hallucination:
+            self._transition(
+                store=store,
+                run_id=run.run_id,
+                from_state=RunState.SUPERVISING,
+                to_state=RunState.AWAITING_OPERATOR,
+                reason=f"{HoldType.SUPERVISION_BLOCKED.value}: {len(hallucinating_ids)} task(s) hallucinated",
+                operator_status=OperatorStatus.HOLD,
+                hold_type=HoldType.SUPERVISION_BLOCKED,
+                hold_context={
+                    "task_verdicts": task_verdicts,
+                    "hallucinating_task_ids": hallucinating_ids,
+                    "supervision_report_artifact_id": report_artifact.artifact_id,
+                },
+            )
+            return "fail"
+
+        self._transition(
+            store=store,
+            run_id=run.run_id,
+            from_state=RunState.SUPERVISING,
+            to_state=RunState.AWAITING_VALIDATION,
+            reason=f"supervision passed: {len(task_verdicts)} tasks reviewed, 0 hallucinations",
+        )
+        return "pass"
 
     def _run_validation_review_cycle(
         self,
@@ -2271,6 +2855,7 @@ class MinimalOrchestrator:
         task: Task,
         iteration: int,
         observed_delta: dict[str, object],
+        run_cwd: Path | None = None,
     ) -> tuple[str, str, list[Finding]]:
         self._transition(
             store=store,
@@ -2285,6 +2870,7 @@ class MinimalOrchestrator:
                 run=run,
                 task=task,
                 iteration=iteration,
+                run_cwd=run_cwd,
             )
         except RiskyValidationCommandError as error:
             self._transition(
@@ -2316,6 +2902,7 @@ class MinimalOrchestrator:
             iteration=iteration,
             observed_delta=observed_delta,
             validation_results=validation_results,
+            run_cwd=run_cwd,
         )
 
         if any_failed:
@@ -2337,6 +2924,8 @@ class MinimalOrchestrator:
                 hold_context={
                     "validation_stage_id": validation_stage_id,
                     "failed_commands": [result.command for result in validation_results if result.returncode != 0],
+                    # Commands that passed earlier in this run and fail now: a fix broke something.
+                    "regressions": list(semantic_audit.surface.validation_delta.get("regressions", [])),
                 },
             )
             store.tasks.update_status(task.task_id, status=TaskStatus.FAILED.value)
@@ -2386,6 +2975,7 @@ class MinimalOrchestrator:
                 semantic_audit=semantic_audit,
                 evidence_verification=EvidenceVerificationReport(report_id=_prefixed_id("evidence_report")),
                 evidence_verification_artifact_id=semantic_audit.report_artifact_id,
+                run_cwd=run_cwd,
             )
             if adjudication_result.held_for_consensus:
                 store.tasks.update_status(task.task_id, status=TaskStatus.IN_PROGRESS.value)
@@ -2428,8 +3018,11 @@ class MinimalOrchestrator:
                 validation_results=validation_results,
                 iteration=iteration,
                 semantic_audit=semantic_audit,
+                run_cwd=run_cwd,
             )
         except ValueError as error:
+            if self._hold_on_backend_failure(store=store, run_id=run.run_id, task=task, from_state=RunState.CHECKING, error=error):
+                return "hold", validation_stage_id, []
             self._transition(
                 store=store,
                 run_id=run.run_id,
@@ -2457,8 +3050,11 @@ class MinimalOrchestrator:
                 semantic_audit=semantic_audit,
                 evidence_verification=checker_result.evidence_verification,
                 evidence_verification_artifact_id=checker_result.evidence_verification_artifact_id,
+                run_cwd=run_cwd,
             )
         except ValueError as error:
+            if self._hold_on_backend_failure(store=store, run_id=run.run_id, task=task, from_state=RunState.ADJUDICATING, error=error):
+                return "hold", validation_stage_id, []
             self._transition(
                 store=store,
                 run_id=run.run_id,
@@ -2504,6 +3100,7 @@ class MinimalOrchestrator:
         run: Run,
         task: Task,
         iteration: int,
+        run_cwd: Path | None = None,
     ) -> tuple[str, list[ValidationExecutionResult], bool]:
         validation_stage_id = _prefixed_id("stage")
         validation_stage = Stage(
@@ -2547,7 +3144,7 @@ class MinimalOrchestrator:
                 )
             _logger.info("validation  run=%s  iteration=%d  cmd=%r", run.run_id, iteration, command_spec.command)
             results = run_validation_commands(
-                self.cwd,
+                run_cwd if run_cwd is not None else self.cwd,
                 [command_spec.argv],
                 stop_on_failure=self.config.validation.stop_on_failure,
                 timeout_seconds=command_spec.timeout_seconds,
@@ -2627,6 +3224,7 @@ class MinimalOrchestrator:
         iteration: int,
         observed_delta: dict[str, object],
         validation_results: list[ValidationExecutionResult],
+        run_cwd: Path | None = None,
     ) -> SemanticAuditStageResult:
         # NOTE on invariant enforcement (v0.2 placeholder):
         # The DifferenceSurface carries an `invariant_delta` field and the
@@ -2653,7 +3251,7 @@ class MinimalOrchestrator:
         open_findings = store.findings.list_by_run(run.run_id)
         policy_pack = self._policy_pack_for_run(run)
         surface_result = build_difference_surface(
-            cwd=self.cwd,
+            cwd=run_cwd if run_cwd is not None else self.cwd,
             run=run,
             task=task,
             iteration=iteration,
@@ -2663,6 +3261,8 @@ class MinimalOrchestrator:
             baseline_snapshot_path=self._resolve_baseline_snapshot_path(store, run.run_id),
             stop_on_failure=self.config.validation.stop_on_failure,
             scope_excludes=policy_pack.scope_rules.exclude if policy_pack is not None else (),
+            finding_trail=self._finding_trail(store=store, run_id=run.run_id, through_iteration=iteration - 1),
+            previously_passing_commands=self._previously_passing_commands(store=store, run_id=run.run_id),
         )
         advisory_findings = [
             SemanticAuditFindingPayload(
@@ -2778,6 +3378,7 @@ class MinimalOrchestrator:
         validation_results: list[ValidationExecutionResult],
         iteration: int,
         semantic_audit: SemanticAuditStageResult,
+        run_cwd: Path | None = None,
     ) -> CheckerStageResult:
         checker = self._required_model("checker")
         stage_id = _prefixed_id("stage")
@@ -2789,8 +3390,8 @@ class MinimalOrchestrator:
         # equivalent to Spacedock's `fresh: true` validation stage.
         checker_surface = semantic_audit.surface
         if self.config.checker.fresh_context:
-            _logger.info("checker  fresh_context=True  stripping observed_delta  run=%s", run.run_id)
-            checker_surface = checker_surface.model_copy(update={"observed_delta": {}})
+            _logger.info("checker  fresh_context=True  stripping implementer self-report  run=%s", run.run_id)
+            checker_surface = strip_implementer_report(checker_surface)
         if self.config.checker.adversarial_probe:
             _logger.info("checker  adversarial_probe=True  adding adversarial section to prompt  run=%s", run.run_id)
         prompt = self._checker_prompt(
@@ -2836,7 +3437,7 @@ class MinimalOrchestrator:
                 "invoke  run=%s  stage=checking  iteration=%d  provider=%s  model=%s",
                 run.run_id, iteration, checker.provider, checker.model,
             )
-            result = invoke_text_prompt(checker, prompt=prompt, cwd=self.cwd, timeout_seconds=checker.timeout_seconds)
+            result = invoke_text_prompt(checker, prompt=prompt, cwd=run_cwd if run_cwd is not None else self.cwd, timeout_seconds=checker.timeout_seconds)
             _logger.info("invoke  done  stage=checking  run=%s  iteration=%d", run.run_id, iteration)
             self._record_model_call(
                 store=store,
@@ -2891,6 +3492,7 @@ class MinimalOrchestrator:
                 checker_stage_id=stage_id,
                 evidence_verification_artifact_id=evidence_verification_artifact_id,
                 payload=payload,
+                run_cwd=run_cwd,
             )
             evidence_verification_artifact = self.artifact_store.write_json(
                 run_id=run.run_id,
@@ -2935,6 +3537,7 @@ class MinimalOrchestrator:
         semantic_audit: SemanticAuditStageResult,
         evidence_verification: EvidenceVerificationReport,
         evidence_verification_artifact_id: str,
+        run_cwd: Path | None = None,
     ) -> AdjudicationStageResult:
         adjudicator = self._required_model("adjudicator")
         if self._should_use_consensus(findings=findings, semantic_audit=semantic_audit):
@@ -2947,6 +3550,7 @@ class MinimalOrchestrator:
                 semantic_audit=semantic_audit,
                 evidence_verification=evidence_verification,
                 evidence_verification_artifact_id=evidence_verification_artifact_id,
+                run_cwd=run_cwd,
             )
         stage_id = _prefixed_id("stage")
         prompt_artifact_id = _prefixed_id("artifact")
@@ -2997,7 +3601,7 @@ class MinimalOrchestrator:
                 "invoke  run=%s  stage=adjudicating  iteration=%d  provider=%s  model=%s",
                 run.run_id, iteration, adjudicator.provider, adjudicator.model,
             )
-            result = invoke_text_prompt(adjudicator, prompt=prompt, cwd=self.cwd, timeout_seconds=adjudicator.timeout_seconds)
+            result = invoke_text_prompt(adjudicator, prompt=prompt, cwd=run_cwd if run_cwd is not None else self.cwd, timeout_seconds=adjudicator.timeout_seconds)
             _logger.info("invoke  done  stage=adjudicating  run=%s  iteration=%d", run.run_id, iteration)
             self._record_model_call(
                 store=store,
@@ -3074,6 +3678,7 @@ class MinimalOrchestrator:
         semantic_audit: SemanticAuditStageResult,
         evidence_verification: EvidenceVerificationReport,
         evidence_verification_artifact_id: str,
+        run_cwd: Path | None = None,
     ) -> AdjudicationStageResult:
         adjudicator = self._required_model("adjudicator")
         has_override = any(
@@ -3154,7 +3759,7 @@ class MinimalOrchestrator:
             )
             store.artifacts.create(prompt_artifact)
             try:
-                result = invoke_text_prompt(member_profile, prompt=prompt, cwd=self.cwd, timeout_seconds=member_profile.timeout_seconds)
+                result = invoke_text_prompt(member_profile, prompt=prompt, cwd=run_cwd if run_cwd is not None else self.cwd, timeout_seconds=member_profile.timeout_seconds)
                 self._record_model_call(
                     store=store,
                     run_id=run.run_id,
@@ -3472,9 +4077,10 @@ class MinimalOrchestrator:
         task_id: str,
         stage_id: str,
         iteration: int,
+        run_cwd: Path | None = None,
     ) -> WorkspaceCheckpoint:
         checkpoint_artifact = capture_workspace_snapshot(
-            self.cwd,
+            run_cwd if run_cwd is not None else self.cwd,
             run_id=run_id,
             artifact_id=_prefixed_id("artifact"),
             artifact_store=self.artifact_store,
@@ -3505,13 +4111,13 @@ class MinimalOrchestrator:
             raise ValueError("no runs found")
         return recent_runs[0]
 
-    def _restore_checkpoint_in_store(self, *, store: object, run_id: str, checkpoint_id: str | None) -> str:
+    def _restore_checkpoint_in_store(self, *, store: object, run_id: str, checkpoint_id: str | None, run_cwd: Path | None = None) -> str:
         checkpoint = self._resolve_checkpoint(store, run_id=run_id, checkpoint_id=checkpoint_id)
         artifact = store.artifacts.get(checkpoint.artifact_id)
         if artifact is None:
             raise ValueError(f"checkpoint artifact not found: {checkpoint.artifact_id}")
         restore_workspace_snapshot(
-            self.cwd,
+            run_cwd if run_cwd is not None else self.cwd,
             artifact_store=self.artifact_store,
             snapshot_artifact=artifact,
         )
@@ -3611,6 +4217,10 @@ class MinimalOrchestrator:
             "Return exactly this JSON shape:",
             '{"touched_files":["src/foo.py"],"touched_symbols":["Foo.bar"],"validation_hints":[{"command":"uv run pytest tests -q","reason":"changed behavior"}],"claims_made":[{"claim":"...","evidence":"..."}],"open_uncertainties":[],"artifact_refs":[]}',
             "",
+            "Each claim's evidence must name something the engine can check: a file you changed, or the exact validation",
+            "command that proves it. Claims with nothing checkable are recorded as unanchored, and claims that cite a failing",
+            "command or a missing file are recorded as contradicted.",
+            "",
             "Only include JSON in your response.",
         ])
         return "\n".join(lines)
@@ -3641,13 +4251,23 @@ class MinimalOrchestrator:
         ) if adversarial_probe else ""
         return (
             "You are the checker stage for a grind run. Review the engine-authored difference surface and return JSON only.\n\n"
+            "Your output is a verdict on the surface, not more code. The surface is the engine's own record of what changed "
+            "(observed_delta.hunks and diff_stats), what the implementer claimed (evidence_delta.claims, each already marked "
+            "anchored / unanchored / contradicted), and what validation actually proved (validation_delta.results).\n"
+            "Rules:\n"
+            "- Every finding must rest on a surface fact. Put it in surface_ref (for example \"hunks:src/foo.py\", "
+            "\"validation_delta.results[0]\", \"claim:c2\") and cite file_path/line_range when it is about code.\n"
+            "- Judge the change against the objective. Do not request refactors, extra abstraction, defensive checks or "
+            "style changes the objective does not need; a fix that adds more surface than it removes risk is itself a finding.\n"
+            "- A contradicted claim is a defect. An unanchored claim is unproven: file it only if the objective depends on it.\n"
+            "- An empty findings array is the correct answer when the surface proves the objective. Do not invent findings.\n\n"
             f"Objective: {objective.strip()}\n\n"
             "Difference surface:\n"
             f"{json.dumps(difference_surface.model_dump(mode='json'), indent=2)}\n\n"
             "Semantic audit:\n"
             f"{json.dumps(semantic_audit.model_dump(mode='json'), indent=2)}\n\n"
             "Return exactly this JSON shape:\n"
-            '{"summary":"...","findings":[{"title":"...","severity":"...","confidence":"...","category":"...","rationale":"...","exact_fix_action":"...","file_path":null,"primary_symbol":null,"line_range":null}]}\n\n'
+            '{"summary":"...","findings":[{"title":"...","severity":"...","confidence":"...","category":"...","rationale":"...","exact_fix_action":"...","surface_ref":"hunks:src/foo.py","file_path":null,"primary_symbol":null,"line_range":null}]}\n\n'
             f"Allowed severity values: {severities}.\n"
             f"Allowed confidence values: {confidences}.\n"
             f"Allowed category values: {categories}.\n"
@@ -3680,6 +4300,9 @@ class MinimalOrchestrator:
             f"{json.dumps(evidence_verification.model_dump(mode='json'), indent=2)}\n\n"
             "Candidate findings:\n"
             f"{findings_summary or '- no candidate findings'}\n\n"
+            "Decide each finding on evidence, not on how persuasive it sounds. Keep a finding open only when the difference "
+            "surface or the evidence verification supports it. Reject findings whose cited file or lines fail verification, "
+            "and findings that ask for changes the objective does not need (speculative hardening, refactors, style).\n\n"
             "Return exactly this JSON shape:\n"
             '{"summary":"...","dispositions":[{"stable_id":"16hexchars","decision":"open","justification":"..."}]}\n\n'
             f"Allowed decision values: {decisions}.\n"
@@ -3693,6 +4316,7 @@ class MinimalOrchestrator:
         checker_stage_id: str,
         evidence_verification_artifact_id: str,
         payload: CheckerResponsePayload,
+        run_cwd: Path | None = None,
     ) -> EvidenceVerificationReport:
         candidates = [
             CandidateFindingForVerification(
@@ -3714,7 +4338,7 @@ class MinimalOrchestrator:
         return verify_candidate_findings(
             report_id=evidence_verification_artifact_id,
             candidates=candidates,
-            cwd=self.cwd,
+            cwd=run_cwd if run_cwd is not None else self.cwd,
         )
 
     def _act_prompt(
@@ -3723,6 +4347,7 @@ class MinimalOrchestrator:
         objective: str,
         findings: list[Finding],
         safe_paths: list[str] | None = None,
+        finding_trail: dict[str, object] | None = None,
     ) -> str:
         findings_summary = "\n".join(
             f"- finding_id: {finding.finding_id}\n  stable_id: {finding.stable_id}\n  severity: {finding.severity.value}\n  title: {finding.title}\n  rationale: {finding.rationale}\n  exact_fix_action: {finding.exact_fix_action}"
@@ -3739,15 +4364,27 @@ class MinimalOrchestrator:
                 "",
                 f"Scope: restrict all changes to these paths: {', '.join(safe_paths)}. Do not modify files outside this set.",
             ])
+        root_open = list((finding_trail or {}).get("root_open") or [])
+        if root_open:
+            lines.extend([
+                "",
+                "Root findings still open (from the first check of this run; fix these first):",
+                *[f"- {item.get('stable_id')}: {item.get('title')}" for item in root_open],
+                "Do not chase problems that are not in the actionable list below. If a fix needs a change elsewhere,",
+                "report it in remaining_open_issues instead of making it.",
+            ])
         lines.extend([
             "",
             "Actionable findings:",
             findings_summary,
             "",
             "Return exactly this JSON shape:",
-            '{"triage":[{"finding_id":"...","action":"fixed","justification":"...","fix_artifact_id":null,"requested_validation_ids":[]}],"remaining_open_issues":[],"new_uncertainties":[]}',
+            '{"triage":[{"finding_id":"...","action":"fixed","justification":"...","fix_artifact_id":null,"requested_validation_ids":[]}],"remaining_open_issues":[],"new_uncertainties":[],"touched_files":["src/foo.py"],"touched_symbols":["Foo.bar"]}',
             "",
-            "Keep fixes minimal and only include JSON in your response.",
+            "Report all files you modified or created in touched_files. Report all symbols you modified in touched_symbols.",
+            "Keep fixes minimal: change only what each finding requires. Do not add defensive code, abstractions or refactors",
+            "beyond the finding; the next check judges your diff, and growth without a closed finding counts against it.",
+            "Only include JSON in your response.",
         ])
         return "\n".join(lines)
 
@@ -3763,12 +4400,21 @@ class MinimalOrchestrator:
         }
 
     def _observed_delta_from_act_output(self, payload: ActStageResponsePayload, *, prev_delta: dict[str, object] | None = None) -> dict[str, object]:
-        # Carry forward the reported_touched_files from the previous delta so the
-        # diff surface doesn't re-flag the same files as unreported on every iteration.
-        prev_touched = list(prev_delta.get("reported_touched_files", [])) if prev_delta else []
+        # Merge Act-reported touched files with previous Do/Act touched files so
+        # the diff surface doesn't flag Act-touched files as unreported (F5 fix).
+        prev_touched: list[str] = list(prev_delta.get("reported_touched_files", [])) if prev_delta else []
+        act_touched: list[str] = list(payload.touched_files)
+        # Deduplicate while preserving order: prev files first, then new Act files.
+        seen: set[str] = set(prev_touched)
+        merged = list(prev_touched)
+        for f in act_touched:
+            if f not in seen:
+                seen.add(f)
+                merged.append(f)
         return {
             "source_stage": "acting",
-            "reported_touched_files": prev_touched,
+            "reported_touched_files": merged,
+            "reported_touched_symbols": list(payload.touched_symbols),
             "triage": [item.model_dump(mode="json") for item in payload.triage],
             "remaining_open_issues": payload.remaining_open_issues,
             "new_uncertainties": payload.new_uncertainties,
@@ -3881,6 +4527,83 @@ class MinimalOrchestrator:
             if not is_safe:
                 violations.append(f)
         return violations
+
+    def _hold_on_backend_failure(
+        self,
+        *,
+        store: object,
+        run_id: str,
+        task: Task,
+        from_state: RunState,
+        error: BaseException,
+    ) -> bool:
+        """Hold (not fail) when a stage died because its model backend did.
+
+        An expired login, an exhausted free quota or a timeout says nothing about
+        the change itself.  Failing the run would strand the approved plan and
+        checkpoints; holding lets the operator fix the backend and resume.
+        """
+        cause = error.__cause__ if error.__cause__ is not None else error
+        if not isinstance(cause, (ModelInvocationError, subprocess.TimeoutExpired)):
+            return False
+        message = str(cause).strip().splitlines()[0][:300] if str(cause).strip() else type(cause).__name__
+        self._transition(
+            store=store,
+            run_id=run_id,
+            from_state=from_state,
+            to_state=RunState.AWAITING_OPERATOR,
+            reason=f"{HoldType.BACKEND_UNAVAILABLE.value}: {from_state.value} backend failed: {message}",
+            operator_status=OperatorStatus.HOLD,
+            hold_type=HoldType.BACKEND_UNAVAILABLE,
+            hold_context={"stage": from_state.value, "error": message},
+        )
+        store.tasks.update_status(task.task_id, status=TaskStatus.IN_PROGRESS.value)
+        return True
+
+    def _finding_trail(self, *, store: object, run_id: str, through_iteration: int) -> dict[str, object]:
+        """The run's finding lineage: where it started, what each fix cycle added and closed.
+
+        root          the first non-empty actionable set of the run (the "x" you set out to fix)
+        root_open     root findings still actionable at through_iteration
+        steps         per iteration: actionable ids, which were new, which closed
+        drift_streak  consecutive latest iterations that introduced new findings while
+                      root findings stayed open (fix x -> y -> z, and x is still broken)
+        """
+        titles: dict[str, str] = {}
+        for finding in store.findings.list_by_run(run_id):
+            titles.setdefault(finding.stable_id, finding.title)
+        steps: list[dict[str, object]] = []
+        root: set[str] = set()
+        seen: set[str] = set()
+        previous: set[str] = set()
+        streak = 0
+        for number in range(1, max(through_iteration, 0) + 1):
+            current = self._actionable_stable_ids_for_iteration(store=store, run_id=run_id, iteration=number)
+            if not current and not previous:
+                continue
+            new = current - seen
+            closed = previous - current
+            if not root and current:
+                root = set(current)
+            elif new and root & current:
+                streak += 1
+            else:
+                streak = 0
+            steps.append({"iteration": number, "actionable": sorted(current), "new": sorted(new), "closed": sorted(closed)})
+            seen |= current
+            previous = current
+        root_open = sorted(root & previous)
+        return {
+            "root": [{"stable_id": sid, "title": titles.get(sid, "")} for sid in sorted(root)],
+            "root_open": [{"stable_id": sid, "title": titles.get(sid, "")} for sid in root_open],
+            "steps": steps,
+            "drift_streak": streak if root_open else 0,
+        }
+
+    def _previously_passing_commands(self, *, store: object, run_id: str) -> list[str]:
+        return sorted(
+            {record.command for record in store.validations.list_by_run(run_id) if record.exit_code == 0}
+        )
 
     def _actionable_stable_ids_for_iteration(
         self,

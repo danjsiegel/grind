@@ -250,7 +250,7 @@ def test_resume_after_hold_allows_worker_handoff(tmp_path: Path, monkeypatch) ->
     monkeypatch.setattr(
         MinimalOrchestrator,
         "_run_do_stage",
-        lambda self, *, store, run, task, iteration: DoStageResponsePayload(
+        lambda self, *, store, run, task, iteration, **kwargs: DoStageResponsePayload(
             touched_files=["README.md"],
             touched_symbols=[],
             validation_hints=[],
@@ -262,7 +262,7 @@ def test_resume_after_hold_allows_worker_handoff(tmp_path: Path, monkeypatch) ->
     monkeypatch.setattr(
         MinimalOrchestrator,
         "_run_validation_review_cycle",
-        lambda self, *, store, run, task, iteration, observed_delta: ("hold", "validation_stage_1", []),
+        lambda self, *, store, run, task, iteration, observed_delta, **kwargs: ("hold", "validation_stage_1", []),
     )
     monkeypatch.setattr(
         "grind.engine.orchestrator.run_validation_commands",
@@ -303,7 +303,7 @@ def test_resume_recovers_interrupted_doing_without_active_lease(tmp_path: Path, 
     monkeypatch.setattr(
         MinimalOrchestrator,
         "_run_do_stage",
-        lambda self, *, store, run, task, iteration: DoStageResponsePayload(
+        lambda self, *, store, run, task, iteration, **kwargs: DoStageResponsePayload(
             touched_files=["README.md"],
             touched_symbols=[],
             validation_hints=[],
@@ -315,7 +315,7 @@ def test_resume_recovers_interrupted_doing_without_active_lease(tmp_path: Path, 
     monkeypatch.setattr(
         MinimalOrchestrator,
         "_run_validation_review_cycle",
-        lambda self, *, store, run, task, iteration, observed_delta: ("hold", "validation_stage_recovered", []),
+        lambda self, *, store, run, task, iteration, observed_delta, **kwargs: ("hold", "validation_stage_recovered", []),
     )
 
     orchestrator = MinimalOrchestrator(cwd=tmp_path)

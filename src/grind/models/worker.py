@@ -15,3 +15,6 @@ class Worker(BaseModel):
     pid: int = Field(ge=1)
     registered_at: datetime = Field(default_factory=_utc_now)
     last_seen_at: datetime = Field(default_factory=_utc_now)
+    # V8: executor hierarchy
+    parent_worker_id: str | None = None
+    role: str | None = None

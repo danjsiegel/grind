@@ -42,11 +42,14 @@ def worktree_branch(run_id: str, task_id: str) -> str:
     return f"grind/{run_id}/{task_id}"
 
 
-def create_worktree(*, cwd: Path, run_id: str, task_id: str) -> tuple[Path, str]:
+def create_worktree(
+    *, cwd: Path, run_id: str, task_id: str, start_point: str | None = None
+) -> tuple[Path, str]:
     """Create a git worktree for a task and return (path, branch_name).
 
     The worktree is created at .grind/worktrees/<run_id>/<task_id>/ on a new
-    branch grind/<run_id>/<task_id>.  The worktree inherits the current HEAD.
+    branch grind/<run_id>/<task_id>.  When start_point is provided, the new
+    branch is created from that commit/branch rather than from HEAD.
 
     Raises subprocess.CalledProcessError if git worktree add fails.
     """
@@ -54,14 +57,29 @@ def create_worktree(*, cwd: Path, run_id: str, task_id: str) -> tuple[Path, str]
     branch = worktree_branch(run_id, task_id)
     path.parent.mkdir(parents=True, exist_ok=True)
 
+    cmd = ["git", "worktree", "add", str(path), "-b", branch]
+    if start_point is not None:
+        cmd.append(start_point)
     subprocess.run(
-        ["git", "worktree", "add", str(path), "-b", branch],
+        cmd,
         cwd=str(cwd),
         check=True,
         capture_output=True,
         text=True,
     )
     return path, branch
+
+
+def get_head_sha(*, cwd: Path) -> str:
+    """Return the current HEAD commit SHA for the given working directory."""
+    result = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=str(cwd),
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return result.stdout.strip()
 
 
 def commit_worktree(*, worktree_path: Path, message: str) -> str | None:

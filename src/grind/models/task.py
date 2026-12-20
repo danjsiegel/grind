@@ -24,3 +24,6 @@ class Task(BaseModel):
     status: TaskStatus = TaskStatus.PENDING
     created_at: datetime = Field(default_factory=_utc_now)
     updated_at: datetime = Field(default_factory=_utc_now)
+    # V8: worktree fleet columns
+    scope_paths: list[str] = Field(default_factory=list)
+    worktree_branch: str | None = None
