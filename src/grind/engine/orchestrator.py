@@ -19,7 +19,7 @@ _logger = logging.getLogger(__name__)
 from grind.artifacts import LocalArtifactStore
 from grind.config import ModelProfileConfig, default_engine_config_path, load_engine_config
 from grind.engine.checkpoints import capture_workspace_snapshot, restore_workspace_snapshot
-from grind.engine.difference_surface_builder import build_difference_surface
+from grind.engine.difference_surface_builder import build_difference_surface, strip_implementer_report
 from grind.engine.evidence_verifier import (
     CandidateFindingForVerification,
     EvidenceVerificationReport,
@@ -326,6 +326,10 @@ class CheckerFindingPayload(BaseModel):
     file_path: str | None = None
     primary_symbol: str | None = None
     line_range: str | None = None
+    # Which surface fact the finding rests on, e.g. "hunks:src/foo.py",
+    # "validation_delta.results[0]", "claim:c2".  A finding that cannot name
+    # one is opinion, not evidence.
+    surface_ref: str | None = None
 
 
 class CheckerResponsePayload(BaseModel):
@@ -1211,6 +1215,29 @@ class MinimalOrchestrator:
                                     "iteration": iteration,
                                     "stable_ids": sorted(actionable_ids),
                                 },
+                            )
+                            store.tasks.update_status(task.task_id, status=TaskStatus.IN_PROGRESS.value)
+                            return make_resume_outcome(
+                                validation_stage_id=validation_stage_id,
+                                final_state=RunState.AWAITING_OPERATOR,
+                                operator_status=OperatorStatus.HOLD,
+                            )
+
+                        drift = self._finding_trail(store=store, run_id=run_id, through_iteration=iteration)
+                        _max_drift = self.config.execution.max_finding_drift
+                        if _max_drift is not None and int(drift.get("drift_streak", 0)) >= _max_drift:
+                            self._transition(
+                                store=store,
+                                run_id=run_id,
+                                from_state=RunState.CHECK_FAILED,
+                                to_state=RunState.AWAITING_OPERATOR,
+                                reason=(
+                                    f"{HoldType.FINDING_DRIFT.value}: {drift['drift_streak']} consecutive fix cycles produced new "
+                                    f"findings while {len(drift['root_open'])} root finding(s) remain open"
+                                ),
+                                operator_status=OperatorStatus.HOLD,
+                                hold_type=HoldType.FINDING_DRIFT,
+                                hold_context={"iteration": iteration, **drift},
                             )
                             store.tasks.update_status(task.task_id, status=TaskStatus.IN_PROGRESS.value)
                             return make_resume_outcome(
@@ -2479,6 +2506,7 @@ class MinimalOrchestrator:
             objective=task.raw_input,
             findings=findings,
             safe_paths=policy_pack.safe_paths if policy_pack is not None else None,
+            finding_trail=self._finding_trail(store=store, run_id=run.run_id, through_iteration=iteration),
         )
         prompt_artifact = self.artifact_store.write_text(
             run_id=run.run_id,
@@ -2873,6 +2901,8 @@ class MinimalOrchestrator:
                 hold_context={
                     "validation_stage_id": validation_stage_id,
                     "failed_commands": [result.command for result in validation_results if result.returncode != 0],
+                    # Commands that passed earlier in this run and fail now: a fix broke something.
+                    "regressions": list(semantic_audit.surface.validation_delta.get("regressions", [])),
                 },
             )
             store.tasks.update_status(task.task_id, status=TaskStatus.FAILED.value)
@@ -3204,6 +3234,8 @@ class MinimalOrchestrator:
             baseline_snapshot_path=self._resolve_baseline_snapshot_path(store, run.run_id),
             stop_on_failure=self.config.validation.stop_on_failure,
             scope_excludes=policy_pack.scope_rules.exclude if policy_pack is not None else (),
+            finding_trail=self._finding_trail(store=store, run_id=run.run_id, through_iteration=iteration - 1),
+            previously_passing_commands=self._previously_passing_commands(store=store, run_id=run.run_id),
         )
         advisory_findings = [
             SemanticAuditFindingPayload(
@@ -3331,8 +3363,8 @@ class MinimalOrchestrator:
         # equivalent to Spacedock's `fresh: true` validation stage.
         checker_surface = semantic_audit.surface
         if self.config.checker.fresh_context:
-            _logger.info("checker  fresh_context=True  stripping observed_delta  run=%s", run.run_id)
-            checker_surface = checker_surface.model_copy(update={"observed_delta": {}})
+            _logger.info("checker  fresh_context=True  stripping implementer self-report  run=%s", run.run_id)
+            checker_surface = strip_implementer_report(checker_surface)
         if self.config.checker.adversarial_probe:
             _logger.info("checker  adversarial_probe=True  adding adversarial section to prompt  run=%s", run.run_id)
         prompt = self._checker_prompt(
@@ -4158,6 +4190,10 @@ class MinimalOrchestrator:
             "Return exactly this JSON shape:",
             '{"touched_files":["src/foo.py"],"touched_symbols":["Foo.bar"],"validation_hints":[{"command":"uv run pytest tests -q","reason":"changed behavior"}],"claims_made":[{"claim":"...","evidence":"..."}],"open_uncertainties":[],"artifact_refs":[]}',
             "",
+            "Each claim's evidence must name something the engine can check: a file you changed, or the exact validation",
+            "command that proves it. Claims with nothing checkable are recorded as unanchored, and claims that cite a failing",
+            "command or a missing file are recorded as contradicted.",
+            "",
             "Only include JSON in your response.",
         ])
         return "\n".join(lines)
@@ -4188,13 +4224,23 @@ class MinimalOrchestrator:
         ) if adversarial_probe else ""
         return (
             "You are the checker stage for a grind run. Review the engine-authored difference surface and return JSON only.\n\n"
+            "Your output is a verdict on the surface, not more code. The surface is the engine's own record of what changed "
+            "(observed_delta.hunks and diff_stats), what the implementer claimed (evidence_delta.claims, each already marked "
+            "anchored / unanchored / contradicted), and what validation actually proved (validation_delta.results).\n"
+            "Rules:\n"
+            "- Every finding must rest on a surface fact. Put it in surface_ref (for example \"hunks:src/foo.py\", "
+            "\"validation_delta.results[0]\", \"claim:c2\") and cite file_path/line_range when it is about code.\n"
+            "- Judge the change against the objective. Do not request refactors, extra abstraction, defensive checks or "
+            "style changes the objective does not need; a fix that adds more surface than it removes risk is itself a finding.\n"
+            "- A contradicted claim is a defect. An unanchored claim is unproven: file it only if the objective depends on it.\n"
+            "- An empty findings array is the correct answer when the surface proves the objective. Do not invent findings.\n\n"
             f"Objective: {objective.strip()}\n\n"
             "Difference surface:\n"
             f"{json.dumps(difference_surface.model_dump(mode='json'), indent=2)}\n\n"
             "Semantic audit:\n"
             f"{json.dumps(semantic_audit.model_dump(mode='json'), indent=2)}\n\n"
             "Return exactly this JSON shape:\n"
-            '{"summary":"...","findings":[{"title":"...","severity":"...","confidence":"...","category":"...","rationale":"...","exact_fix_action":"...","file_path":null,"primary_symbol":null,"line_range":null}]}\n\n'
+            '{"summary":"...","findings":[{"title":"...","severity":"...","confidence":"...","category":"...","rationale":"...","exact_fix_action":"...","surface_ref":"hunks:src/foo.py","file_path":null,"primary_symbol":null,"line_range":null}]}\n\n'
             f"Allowed severity values: {severities}.\n"
             f"Allowed confidence values: {confidences}.\n"
             f"Allowed category values: {categories}.\n"
@@ -4227,6 +4273,9 @@ class MinimalOrchestrator:
             f"{json.dumps(evidence_verification.model_dump(mode='json'), indent=2)}\n\n"
             "Candidate findings:\n"
             f"{findings_summary or '- no candidate findings'}\n\n"
+            "Decide each finding on evidence, not on how persuasive it sounds. Keep a finding open only when the difference "
+            "surface or the evidence verification supports it. Reject findings whose cited file or lines fail verification, "
+            "and findings that ask for changes the objective does not need (speculative hardening, refactors, style).\n\n"
             "Return exactly this JSON shape:\n"
             '{"summary":"...","dispositions":[{"stable_id":"16hexchars","decision":"open","justification":"..."}]}\n\n'
             f"Allowed decision values: {decisions}.\n"
@@ -4271,6 +4320,7 @@ class MinimalOrchestrator:
         objective: str,
         findings: list[Finding],
         safe_paths: list[str] | None = None,
+        finding_trail: dict[str, object] | None = None,
     ) -> str:
         findings_summary = "\n".join(
             f"- finding_id: {finding.finding_id}\n  stable_id: {finding.stable_id}\n  severity: {finding.severity.value}\n  title: {finding.title}\n  rationale: {finding.rationale}\n  exact_fix_action: {finding.exact_fix_action}"
@@ -4287,6 +4337,15 @@ class MinimalOrchestrator:
                 "",
                 f"Scope: restrict all changes to these paths: {', '.join(safe_paths)}. Do not modify files outside this set.",
             ])
+        root_open = list((finding_trail or {}).get("root_open") or [])
+        if root_open:
+            lines.extend([
+                "",
+                "Root findings still open (from the first check of this run; fix these first):",
+                *[f"- {item.get('stable_id')}: {item.get('title')}" for item in root_open],
+                "Do not chase problems that are not in the actionable list below. If a fix needs a change elsewhere,",
+                "report it in remaining_open_issues instead of making it.",
+            ])
         lines.extend([
             "",
             "Actionable findings:",
@@ -4296,7 +4355,9 @@ class MinimalOrchestrator:
             '{"triage":[{"finding_id":"...","action":"fixed","justification":"...","fix_artifact_id":null,"requested_validation_ids":[]}],"remaining_open_issues":[],"new_uncertainties":[],"touched_files":["src/foo.py"],"touched_symbols":["Foo.bar"]}',
             "",
             "Report all files you modified or created in touched_files. Report all symbols you modified in touched_symbols.",
-            "Keep fixes minimal and only include JSON in your response.",
+            "Keep fixes minimal: change only what each finding requires. Do not add defensive code, abstractions or refactors",
+            "beyond the finding; the next check judges your diff, and growth without a closed finding counts against it.",
+            "Only include JSON in your response.",
         ])
         return "\n".join(lines)
 
@@ -4439,6 +4500,51 @@ class MinimalOrchestrator:
             if not is_safe:
                 violations.append(f)
         return violations
+
+    def _finding_trail(self, *, store: object, run_id: str, through_iteration: int) -> dict[str, object]:
+        """The run's finding lineage: where it started, what each fix cycle added and closed.
+
+        root          the first non-empty actionable set of the run (the "x" you set out to fix)
+        root_open     root findings still actionable at through_iteration
+        steps         per iteration: actionable ids, which were new, which closed
+        drift_streak  consecutive latest iterations that introduced new findings while
+                      root findings stayed open (fix x -> y -> z, and x is still broken)
+        """
+        titles: dict[str, str] = {}
+        for finding in store.findings.list_by_run(run_id):
+            titles.setdefault(finding.stable_id, finding.title)
+        steps: list[dict[str, object]] = []
+        root: set[str] = set()
+        seen: set[str] = set()
+        previous: set[str] = set()
+        streak = 0
+        for number in range(1, max(through_iteration, 0) + 1):
+            current = self._actionable_stable_ids_for_iteration(store=store, run_id=run_id, iteration=number)
+            if not current and not previous:
+                continue
+            new = current - seen
+            closed = previous - current
+            if not root and current:
+                root = set(current)
+            elif new and root & current:
+                streak += 1
+            else:
+                streak = 0
+            steps.append({"iteration": number, "actionable": sorted(current), "new": sorted(new), "closed": sorted(closed)})
+            seen |= current
+            previous = current
+        root_open = sorted(root & previous)
+        return {
+            "root": [{"stable_id": sid, "title": titles.get(sid, "")} for sid in sorted(root)],
+            "root_open": [{"stable_id": sid, "title": titles.get(sid, "")} for sid in root_open],
+            "steps": steps,
+            "drift_streak": streak if root_open else 0,
+        }
+
+    def _previously_passing_commands(self, *, store: object, run_id: str) -> list[str]:
+        return sorted(
+            {record.command for record in store.validations.list_by_run(run_id) if record.exit_code == 0}
+        )
 
     def _actionable_stable_ids_for_iteration(
         self,

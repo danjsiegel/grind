@@ -4,12 +4,12 @@ build-backend = "hatchling.build"
 
 [project]
 name = "grind"
-version = "0.1.0"
-description = "Evidence-driven AI orchestration engine: plan, implement, validate, check, and decide — with a DuckDB audit ledger and resumable operator gates."
+version = "0.2.0"
+description = "Make AI code changes prove themselves: an engine-built difference surface, judged by an independent model, gated by evidence."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
-keywords = ["ai", "orchestration", "agents", "pdca", "duckdb", "lancedb"]
+keywords = ["ai", "agents", "code-review", "adversarial-review", "difference-surface", "verification", "claude-code", "kilo", "pdca", "duckdb"]
 classifiers = [
   "Development Status :: 4 - Beta",
   "Environment :: Console",
@@ -23,24 +23,29 @@ classifiers = [
   "Topic :: Software Development :: Libraries :: Application Frameworks",
 ]
 dependencies = [
-  "duckdb==1.5.4",
-  "lancedb>=0.6,<1",
-  "pydantic>=2.11,<3",
-  "pytz>=2024,<2026",
-  "PyYAML>=6,<7",
+  "duckdb==2.0.1",
+  "lancedb>=0.42,<1",
+  "pydantic>=2.14,<3",
+  "pytz>=2026.1",
+  "PyYAML>=6.0.5,<7",
 ]
+
+[project.urls]
+Homepage = "https://github.com/danjsiegel/grind"
+Repository = "https://github.com/danjsiegel/grind"
+Issues = "https://github.com/danjsiegel/grind/issues"
 
 [project.scripts]
 grind = "grind.cli:main"
 
 [project.optional-dependencies]
 dev = [
-  "pytest>=8.3,<9",
+  "pytest>=9.2,<10",
 ]
 
 [dependency-groups]
 dev = [
-  "pytest>=8.3,<9",
+  "pytest>=9.2,<10",
 ]
 
 [tool.pytest.ini_options]

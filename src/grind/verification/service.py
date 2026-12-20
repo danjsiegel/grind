@@ -13,7 +13,8 @@ from grind.verification.models import (
     VerificationRequest,
 )
 from grind.verification.protocols import BackendProbe, BackendVerifier
-from grind.verification.probes import github_cli_probe_pack, kilo_cli_probe_pack
+from grind.config import SUPPORTED_PROVIDERS
+from grind.verification.probes import claude_cli_probe_pack, github_cli_probe_pack, kilo_cli_probe_pack
 
 
 class VerificationConfigError(ValueError):
@@ -26,7 +27,7 @@ class DefaultBackendVerifier(BackendVerifier):
         request: VerificationRequest,
         config: object | None = None,
     ) -> VerificationRequest:
-        if request.backend not in {"github_cli", "kilo_cli"}:
+        if request.backend not in SUPPORTED_PROVIDERS:
             raise VerificationConfigError(f"unsupported backend: {request.backend}")
 
         if request.model or not request.role:
@@ -40,6 +41,8 @@ class DefaultBackendVerifier(BackendVerifier):
             return github_cli_probe_pack()
         if backend == "kilo_cli":
             return kilo_cli_probe_pack()
+        if backend == "claude_cli":
+            return claude_cli_probe_pack()
         raise VerificationConfigError(f"unsupported backend: {backend}")
 
     def verify(self, request: VerificationRequest) -> VerificationReport:
@@ -127,5 +130,9 @@ def maker_owned_prerequisites(backend: str) -> list[str]:
     if backend == "kilo_cli":
         return [
             "Kilo auth configuration, model catalog semantics, and agent meanings remain authoritative upstream",
+        ]
+    if backend == "claude_cli":
+        return [
+            "Claude Code login or ANTHROPIC_API_KEY, model aliases, and permission semantics remain authoritative upstream",
         ]
     return []

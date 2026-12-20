@@ -2679,3 +2679,80 @@ def test_session_bridge_links_overlapping_sessions(tmp_path: Path, monkeypatch, 
         artifacts = store.artifacts.list_by_run(run_id)
     agentsview_artifacts = [a for a in artifacts if a.artifact_type == "agentsview_session"]
     assert len(agentsview_artifacts) == 1
+
+
+def test_resume_holds_on_finding_drift_when_fixes_chase_new_problems(tmp_path: Path, monkeypatch, capsys) -> None:
+    """Fix x -> find y -> fix y -> find z, and x is still open: hold before chasing q."""
+    main(["init", "--cwd", str(tmp_path)])
+    capsys.readouterr()
+    checker_calls = {"n": 0}
+    act_prompts: list[str] = []
+
+    def finding(symbol: str, title: str) -> str:
+        return (
+            f'{{"title":"{title}","severity":"high","confidence":"proven","category":"correctness",'
+            f'"rationale":"{title} is broken.","exact_fix_action":"Fix {symbol}.",'
+            f'"surface_ref":"hunks:src/app.py","file_path":"tests/test_cli.py","primary_symbol":"{symbol}","line_range":"1-2"}}'
+        )
+
+    def model_response(prompt: str) -> ModelInvocationResult:
+        if prompt.startswith("You are planning a grind task"):
+            return ModelInvocationResult(command=["p"], stdout='{"plan":"fix x"}', stderr="", returncode=0)
+        if prompt.startswith("You are the do stage implementer") or prompt.startswith("You are the act stage implementer"):
+            if prompt.startswith("You are the act stage"):
+                act_prompts.append(prompt)
+                return ModelInvocationResult(
+                    command=["a"],
+                    stdout='{"triage":[],"remaining_open_issues":[],"new_uncertainties":[],"touched_files":[],"touched_symbols":[]}',
+                    stderr="",
+                    returncode=0,
+                )
+            return ModelInvocationResult(
+                command=["d"],
+                stdout='{"touched_files":[],"touched_symbols":[],"validation_hints":[],"claims_made":[],"open_uncertainties":[],"artifact_refs":[]}',
+                stderr="",
+                returncode=0,
+            )
+        if prompt.startswith("You are the checker stage"):
+            checker_calls["n"] += 1
+            chase = ["root_x", "chase_y", "chase_z", "chase_q", "chase_r"][: checker_calls["n"]]
+            items = [finding("root_x", "Original bug x")] + [finding(sym, f"Side effect {sym}") for sym in chase[1:][-1:]]
+            return ModelInvocationResult(command=["c"], stdout='{"summary":"s","findings":[' + ",".join(items) + "]}", stderr="", returncode=0)
+        if prompt.startswith("You are the adjudicator stage"):
+            ids = [chunk.split("\n", 1)[0] for chunk in prompt.split("stable_id: ")[1:]]
+            dispositions = ",".join(
+                f'{{"stable_id":"{sid}","decision":"open","justification":"real"}}' for sid in ids
+            )
+            return ModelInvocationResult(command=["j"], stdout='{"summary":"s","dispositions":[' + dispositions + "]}", stderr="", returncode=0)
+        raise AssertionError(f"unexpected prompt: {prompt[:80]}")
+
+    monkeypatch.setattr(
+        "grind.engine.orchestrator.invoke_text_prompt",
+        lambda profile, *, prompt, cwd, timeout_seconds=300: model_response(prompt),
+    )
+    monkeypatch.setattr(
+        "grind.engine.orchestrator.run_validation_commands",
+        lambda cwd, commands, *, stop_on_failure, timeout_seconds: [
+            _validation_result(commands, returncode=0, stdout="passed", stderr="")
+        ],
+    )
+
+    run_payload = (main(["run", "fix x", "--cwd", str(tmp_path), "--json"]), json.loads(capsys.readouterr().out))[1]
+    assert main(["approve", run_payload["run_id"], "--cwd", str(tmp_path), "--max-iterations", "8", "--json"]) == 0
+    capsys.readouterr()
+    assert main(["resume", run_payload["run_id"], "--cwd", str(tmp_path), "--json"]) == 0
+    capsys.readouterr()
+
+    assert main(["status", "--run-id", run_payload["run_id"], "--cwd", str(tmp_path), "--json"]) == 0
+    status_payload = json.loads(capsys.readouterr().out)
+    assert status_payload["hold_reason"].startswith("finding_drift:")
+    assert status_payload["iteration_count"] == 3
+    # The act stage was steered back to the root finding each time.
+    assert act_prompts and all("Original bug x" in p.split("Actionable findings:")[0] for p in act_prompts)
+
+    with open_state_store(Path(run_payload["database_path"])) as store:
+        run = store.runs.get(run_payload["run_id"])
+    context = run.current_hold_context
+    assert [item["title"] for item in context["root_open"]] == ["Original bug x"]
+    assert context["drift_streak"] == 2
+    assert [len(step["new"]) for step in context["steps"]] == [1, 1, 1]

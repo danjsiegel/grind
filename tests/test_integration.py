@@ -95,7 +95,7 @@ def test_github_cli_quack_smoke(tmp_path: Path, monkeypatch, capsys) -> None:
     _patch_prompt_runner(monkeypatch)
     _patch_probe_commands(monkeypatch, kilo_model="kilo/openai/test-model")
 
-    assert main(["init", "--cwd", str(tmp_path)]) == 0
+    assert main(["init", "--cwd", str(tmp_path), "--preset", "copilot"]) == 0
     capsys.readouterr()
 
     exit_code = main([
