@@ -2,6 +2,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import subprocess
+
+from unittest.mock import patch
+
 from grind.verification.models import ProbeKind, ProbeStatus, VerificationRequest
 from grind.verification.service import DefaultBackendVerifier
 
@@ -77,6 +81,47 @@ class OptionalSkippedProbe:
 
 
 def test_strict_mode_keeps_optional_skipped_probe_non_blocking() -> None:
+    verifier = DefaultBackendVerifier()
+    verifier.probes_for = lambda backend: [OptionalSkippedProbe()]  # type: ignore[method-assign]
+
+    report = verifier.verify(
+        VerificationRequest(
+            backend="kilo_cli",
+            model="kilo/openai/test-model",
+            strict=True,
+        )
+    )
+
+    assert report.overall_status.value == "passed"
+    assert report.probes[0].status == ProbeStatus.SKIPPED
+
+
+def test_claude_auth_status_probe_rejects_empty_auth_method(tmp_path: Path) -> None:
+    from grind.verification.probes import claude_auth_status_probe
+    from grind.verification.models import VerificationRequest
+
+    # Monkeypatch run_command to return empty authMethod
+    import grind.verification.probes as probes_module
+
+    with patch.object(probes_module, "run_command") as mock_run:
+        # Configure to return a successful auth status with empty authMethod
+        mock_completed = subprocess.CompletedProcess(
+            args=["claude", "auth", "status"],
+            returncode=0,
+            stdout='{"authMethod":""}',
+            stderr="",
+        )
+        mock_run.return_value = mock_completed
+
+        request = VerificationRequest(
+            backend="claude_cli",
+            model="test-model",
+            cwd=tmp_path,
+        )
+
+        result = claude_auth_status_probe(request)
+
+    assert result.status == ProbeStatus.FAILED
     verifier = DefaultBackendVerifier()
     verifier.probes_for = lambda backend: [OptionalSkippedProbe()]  # type: ignore[method-assign]
 

@@ -64,7 +64,7 @@ def claude_auth_status_probe(request: VerificationRequest) -> ProbeResult:
         method = json.loads(completed.stdout or "{}").get("authMethod")
     except (json.JSONDecodeError, AttributeError):
         method = None
-    status = ProbeStatus.PASSED if completed.returncode == 0 and method not in (None, "none") else ProbeStatus.FAILED
+    status = ProbeStatus.PASSED if completed.returncode == 0 and method not in (None, "none", "") else ProbeStatus.FAILED
     reason = f"authenticated via {method}" if status == ProbeStatus.PASSED else "claude is not logged in (run `claude` once, or set ANTHROPIC_API_KEY)"
     return build_probe_result(request, "claude_cli.auth_status", ProbeKind.AUTH, status, reason, completed)
 

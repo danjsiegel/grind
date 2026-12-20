@@ -85,6 +85,18 @@ def test_build_difference_surface_uses_authoritative_workspace_delta(tmp_path: P
     assert result.surface.validation_delta["stop_on_failure"] is True
 
 
+def test_git_touched_files_returns_empty_when_git_missing(tmp_path: Path) -> None:
+    from grind.engine.difference_surface_builder import _git_touched_files
+
+    with patch(
+        "grind.engine.difference_surface_builder.subprocess.run",
+        side_effect=FileNotFoundError("git not found"),
+    ):
+        touched = _git_touched_files(tmp_path)
+
+    assert touched == []
+
+
 def test_git_touched_files_handles_rename_entries(tmp_path: Path) -> None:
     # git status --short represents renames as "R  old.py -> new.py".
     # Both the old name and the new name should appear in touched_files.
