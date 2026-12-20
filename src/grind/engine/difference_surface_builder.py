@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+import difflib
 from fnmatch import fnmatch
 from hashlib import sha256
 from io import BytesIO
@@ -28,6 +29,60 @@ class DifferenceSurfaceBuildResult:
     reported_but_unchanged_files: list[str]
     unreported_changed_files: list[str]
     git_touched_files: list[str]
+    diff_stats: dict[str, dict[str, int]] = field(default_factory=dict)
+    claim_ledger: list[dict[str, object]] = field(default_factory=list)
+
+
+# Budgets for the content-level part of the surface.  The checker must see the
+# actual change to judge it, but an unbounded diff blows the prompt and buries
+# the signal, so hunks are capped per file and in total.
+MAX_HUNK_CHARS_PER_FILE = 6_000
+MAX_HUNK_CHARS_TOTAL = 40_000
+MAX_DIFFABLE_BYTES = 512_000
+
+# Keys in observed_delta that come from the maker (model self-report).  These
+# are advisory and are the only keys stripped for a fresh-context checker.
+IMPLEMENTER_REPORTED_KEYS = frozenset(
+    {
+        "reported_touched_files",
+        "reported_touched_symbols",
+        "validation_hints",
+        "claims_made",
+        "open_uncertainties",
+        "artifact_refs",
+        "triage",
+        "remaining_open_issues",
+        "new_uncertainties",
+        "existing_reported_files",
+        "missing_reported_files",
+        "reported_but_unchanged_files",
+        "unreported_changed_files",
+    }
+)
+
+
+def strip_implementer_report(surface: DifferenceSurface) -> DifferenceSurface:
+    """Return a copy of *surface* with only engine-authoritative facts.
+
+    A fresh-context checker must not be primed by what the maker *said* it did,
+    but it still needs to see what the engine *observed* changed.
+    """
+    observed = {
+        key: value
+        for key, value in surface.observed_delta.items()
+        if key not in IMPLEMENTER_REPORTED_KEYS
+    }
+    evidence = {
+        key: value
+        for key, value in surface.evidence_delta.items()
+        if key not in {"claims", "claim_count", "claims_with_evidence", "claims_anchored", "claims_unanchored", "claims_contradicted"}
+    }
+    risk = {
+        key: value
+        for key, value in surface.risk_delta.items()
+        if key not in {"missing_reported_files", "reported_but_unchanged_files", "unreported_changed_files", "unanchored_claims", "contradicted_claims"}
+    }
+    return surface.model_copy(update={"observed_delta": observed, "evidence_delta": evidence, "risk_delta": risk})
 
 
 def build_difference_surface(
@@ -42,6 +97,8 @@ def build_difference_surface(
     baseline_snapshot_path: Path | None,
     stop_on_failure: bool,
     scope_excludes: Sequence[str] = (),
+    finding_trail: dict[str, object] | None = None,
+    previously_passing_commands: Sequence[str] = (),
 ) -> DifferenceSurfaceBuildResult:
     reported_touched_files = [str(path) for path in observed_delta.get("reported_touched_files", [])]
     current_snapshot = _snapshot_workspace(cwd, scope_excludes=scope_excludes)
@@ -76,6 +133,20 @@ def build_difference_surface(
         path for path in authoritative_touched_files if path not in effective_reported
     )
 
+    diff_stats, hunks, hunks_truncated = _content_delta(
+        cwd=cwd,
+        baseline_snapshot_path=baseline_snapshot_path,
+        added_files=added_files,
+        modified_files=modified_files,
+        removed_files=removed_files,
+    )
+    passed_before = set(previously_passing_commands)
+    regressions = sorted(
+        result.command for result in validation_results if result.returncode != 0 and result.command in passed_before
+    )
+    churn_added = sum(stat["added"] for stat in diff_stats.values())
+    churn_removed = sum(stat["removed"] for stat in diff_stats.values())
+
     validation_summary = [
         {
             "command": result.command,
@@ -85,11 +156,21 @@ def build_difference_surface(
         for result in validation_results
     ]
     claims = [claim for claim in observed_delta.get("claims_made", []) if isinstance(claim, dict)]
+    claim_ledger = _anchor_claims(
+        claims,
+        touched_files=authoritative_touched_files,
+        missing_files=missing_reported_files,
+        validation_results=validation_results,
+    )
+    unanchored_claims = [entry for entry in claim_ledger if entry["status"] == "unanchored"]
+    contradicted_claims = [entry for entry in claim_ledger if entry["status"] == "contradicted"]
     capability_parts = ["filesystem"]
     if baseline_snapshot_path is not None:
         capability_parts.append("baseline_snapshot")
     if git_touched_files:
         capability_parts.append("git")
+    if diff_stats:
+        capability_parts.append("content_diff")
     capability_level = "+".join(capability_parts)
     unsupported_checks = ["symbol_graph", "dependency_graph", "invariant_enforcement"]
 
@@ -113,6 +194,9 @@ def build_difference_surface(
             "reported_but_unchanged_files": reported_but_unchanged_files,
             "unreported_changed_files": unreported_changed_files,
             "git_touched_files": git_touched_files,
+            "diff_stats": diff_stats,
+            "hunks": hunks,
+            "hunks_truncated": hunks_truncated,
         },
         evidence_delta={
             "baseline_snapshot_present": baseline_snapshot_path is not None,
@@ -122,6 +206,10 @@ def build_difference_surface(
             "open_findings_before_check": len(open_findings),
             "claim_count": len(claims),
             "claims_with_evidence": sum(1 for claim in claims if claim.get("evidence")),
+            "claims_anchored": sum(1 for entry in claim_ledger if entry["status"] == "anchored"),
+            "claims_unanchored": len(unanchored_claims),
+            "claims_contradicted": len(contradicted_claims),
+            "claims": claim_ledger,
         },
         risk_delta={
             "missing_reported_files": missing_reported_files,
@@ -129,13 +217,23 @@ def build_difference_surface(
             "unreported_changed_files": unreported_changed_files,
             "removed_files": removed_files,
             "validation_failed": any(result.returncode != 0 for result in validation_results),
+            "regressions": regressions,
+            "unanchored_claims": [entry["claim"] for entry in unanchored_claims],
+            "contradicted_claims": [entry["claim"] for entry in contradicted_claims],
+            "churn": {
+                "files_changed": len(authoritative_touched_files),
+                "lines_added": churn_added,
+                "lines_removed": churn_removed,
+            },
         },
         findings_delta={
             "open_findings": [finding.stable_id for finding in open_findings if finding.status == FindingStatus.OPEN],
+            "trail": finding_trail or {},
         },
         validation_delta={
             "results": validation_summary,
             "stop_on_failure": stop_on_failure,
+            "regressions": regressions,
             "hinted_commands": [
                 hint.get("command")
                 for hint in observed_delta.get("validation_hints", [])
@@ -171,7 +269,149 @@ def build_difference_surface(
         reported_but_unchanged_files=reported_but_unchanged_files,
         unreported_changed_files=unreported_changed_files,
         git_touched_files=git_touched_files,
+        diff_stats=diff_stats,
+        claim_ledger=claim_ledger,
     )
+
+
+def _content_delta(
+    *,
+    cwd: Path,
+    baseline_snapshot_path: Path | None,
+    added_files: list[str],
+    modified_files: list[str],
+    removed_files: list[str],
+) -> tuple[dict[str, dict[str, int]], dict[str, str], bool]:
+    """Line-level stats and bounded unified-diff hunks for every changed file.
+
+    Without a baseline snapshot there is nothing authoritative to diff against,
+    so the content delta is empty rather than guessed.
+    """
+    if baseline_snapshot_path is None:
+        return {}, {}, False
+
+    wanted = set(modified_files) | set(removed_files)
+    baseline_texts = _tarball_texts(baseline_snapshot_path, wanted)
+    stats: dict[str, dict[str, int]] = {}
+    hunks: dict[str, str] = {}
+    truncated = False
+    budget = MAX_HUNK_CHARS_TOTAL
+
+    for path in sorted(set(added_files) | wanted):
+        before = baseline_texts.get(path, "") if path in wanted else ""
+        after = "" if path in removed_files else _read_text(cwd / path)
+        if before is None or after is None:
+            stats[path] = {"added": 0, "removed": 0, "binary": 1}
+            continue
+        diff_lines = list(
+            difflib.unified_diff(
+                before.splitlines(),
+                after.splitlines(),
+                fromfile=f"a/{path}",
+                tofile=f"b/{path}",
+                lineterm="",
+                n=2,
+            )
+        )
+        added = sum(1 for line in diff_lines if line.startswith("+") and not line.startswith("+++"))
+        removed = sum(1 for line in diff_lines if line.startswith("-") and not line.startswith("---"))
+        stats[path] = {"added": added, "removed": removed}
+        text = "\n".join(diff_lines)
+        if len(text) > MAX_HUNK_CHARS_PER_FILE:
+            text = text[:MAX_HUNK_CHARS_PER_FILE] + "\n... [hunk truncated]"
+            truncated = True
+        if budget <= 0:
+            truncated = True
+            continue
+        if len(text) > budget:
+            text = text[:budget] + "\n... [surface hunk budget exhausted]"
+            truncated = True
+        budget -= len(text)
+        hunks[path] = text
+    return stats, hunks, truncated
+
+
+def _read_text(path: Path) -> str | None:
+    try:
+        if path.stat().st_size > MAX_DIFFABLE_BYTES:
+            return None
+        payload = path.read_bytes()
+    except OSError:
+        return ""
+    return _decode_text(payload)
+
+
+def _decode_text(payload: bytes) -> str | None:
+    if len(payload) > MAX_DIFFABLE_BYTES or b"\x00" in payload[:8192]:
+        return None
+    try:
+        return payload.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def _tarball_texts(snapshot_path: Path, wanted: set[str]) -> dict[str, str | None]:
+    texts: dict[str, str | None] = {}
+    if not wanted:
+        return texts
+    with tarfile.open(snapshot_path, mode="r:gz") as archive:
+        for member in archive.getmembers():
+            if not member.isfile() or member.name not in wanted:
+                continue
+            extracted = archive.extractfile(member)
+            if extracted is None:
+                continue
+            texts[member.name] = _decode_text(extracted.read())
+    return texts
+
+
+def _anchor_claims(
+    claims: list[dict[str, object]],
+    *,
+    touched_files: list[str],
+    missing_files: list[str],
+    validation_results: list[ValidationExecutionResult],
+) -> list[dict[str, object]]:
+    """Bind each implementer claim to something the engine can check.
+
+    anchored      the evidence names a file the engine saw change, or a
+                  validation command that actually ran and passed.
+    contradicted  the evidence leans on a validation command that failed, or on
+                  a file the implementer reported but that does not exist.
+    unanchored    the evidence names nothing checkable.  Not necessarily wrong,
+                  but it is assertion, not proof.
+    """
+    passed = [result.command for result in validation_results if result.returncode == 0]
+    failed = [result.command for result in validation_results if result.returncode != 0]
+    ledger: list[dict[str, object]] = []
+    for index, claim in enumerate(claims, start=1):
+        claim_text = str(claim.get("claim") or "").strip()
+        evidence_text = str(claim.get("evidence") or "").strip()
+        haystack = f"{claim_text}\n{evidence_text}"
+        cited_files = sorted({path for path in touched_files if path and path in haystack})
+        cited_missing = sorted({path for path in missing_files if path and path in haystack})
+        cited_passed = [command for command in passed if command and command in haystack]
+        cited_failed = [command for command in failed if command and command in haystack]
+        if cited_failed or cited_missing:
+            status = "contradicted"
+        elif cited_files or cited_passed:
+            status = "anchored"
+        else:
+            status = "unanchored"
+        ledger.append(
+            {
+                "claim_id": f"c{index}",
+                "claim": claim_text or evidence_text or "(empty claim)",
+                "status": status,
+                "anchors": {
+                    "files": cited_files,
+                    "passing_validations": cited_passed,
+                    "failing_validations": cited_failed,
+                    "missing_files": cited_missing,
+                },
+            }
+        )
+    return ledger
 
 
 def _surface_id(run_id: str, iteration: int) -> str:

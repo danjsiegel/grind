@@ -1,411 +1,185 @@
 # grind
 
-`grind` is a plan/do/check/act workflow for software change.
+**Make AI code changes prove themselves.**
 
-I first built this workflow for myself as a shell script. This version rebuilds
-it around DuckDB as the canonical ledger, adds Quack-aware shared state for
-multi-worker setups, and records the work as runs, artifacts, validation output,
-findings, and holds instead of leaving everything in terminal scrollback.
+Grind is an orchestrator for AI coding agents built on three ideas:
 
-The point is simple: do not trust a single pass. Plan the change, make the
-change, validate what actually happened, and run an independent check before
-calling it done. If a change cannot survive validation and review, Grind does
-not call it done.
+1. **The judge looks at facts, not the story.** It reviews an engine-built *difference surface*, not the maker's summary.
+2. **A different model judges.** A model reviewing its own family's work gives itself a high five for the same mistake it made.
+3. **Chat history is not state.** The run lives in a DuckDB ledger, so grind knows what you set out to fix, what each fix changed, and when you've wandered off.
 
-## What Grind does today
+## 1. The difference surface
 
-- scaffolds a `.grind/` workspace inside a target repository
-- stores runs, tasks, stages, artifacts, validations, findings, checkpoints,
-  and operator actions in DuckDB — with a full audit ledger
-- runs planner, implementer, checker, and adjudicator steps with resumable operator holds
-- supports Quack-aware state bootstrapping for shared multi-worker setups
-- sequential worktree fan-out: the planner can decompose work into non-overlapping
-  tasks, each implemented in its own git branch, merged back after all complete
-- structured operator gates with evidence-first hold briefs
-  (`plan_review`, `validation_blocked`, `scope_expansion`, `merge_conflict`, and others)
-- background runs with `grind run --background` and live log tailing
-- auto-retention and pruning of old terminal runs and artifacts
-- LanceDB-backed retrieval for context-aware planning
-- `grind survey`: run history analytics from the DuckDB ledger
-- `grind debrief`: session summary written to `.grind/sessions/`
-- `grind export-task`: portable markdown audit report for any run
-- `grind session-bridge`: correlates AgentsView agent sessions with grind runs
-- `grind worktrees`: shows worktree task execution status
-- keeps validation output and review artifacts instead of treating them as
-  throwaway logs
+Models generate. That is what they do. Ask one to review a change and it
+generates review: more suggestions, more "hardening", more code. Ask it again
+and you get more. Adversarial review on its own just points the generator at
+your diff, and the diff gets bigger until nobody can maintain it.
 
-## What it does not do yet
+Grind points the generator at something else: the **difference surface**.
 
-- shared object-store artifact backends (S3, GCS) — local filesystem only
-- OpenTelemetry tracing and metrics
-- a plugin or backend marketplace beyond the shipped GitHub CLI and Kilo CLI integrations
-- true parallel worktree execution (concurrent fan-out) — sequential only in v0.1
-- full invariant lifecycle enforcement — tables exist, enforcement logic is v0.2
+Before any model judges a change, the engine computes what actually happened:
+which files changed and how (real hunks, from a baseline snapshot, not the
+model's summary), which of the implementer's claims are anchored to evidence,
+which are contradicted by it, and what validation actually proved. A separate
+model, from a different model family by default, then rules on that surface.
+Its output is still "something", but that something is a verdict with a
+citation: proof the change is right, or proof it is wrong. It is not a fresh
+pile of changes made for their own sake.
 
----
+> Facts are computed, not claimed. Hypotheses must prove they satisfy the facts.
 
-## Prerequisites
-
-`grind` delegates model execution to one or both of these backends. Install and
-authenticate whichever you intend to use.
-
-### GitHub Copilot CLI (`github_cli`)
-
-```bash
-brew install gh
-gh auth login
-gh auth status
+```text
+ plan ──► do ──► validate ──► difference surface ──► check ──► adjudicate ──► act / done
+            ▲                  (engine-built, not        (judges the     (evidence, not
+            │                   model-reported)           surface only)   persuasion)
+            └───────────────── only adjudicated, evidence-backed findings ─────┘
 ```
 
-`github_cli` uses `gh copilot`. Your GitHub account must have an active
-Copilot entitlement.
+### What's on the difference surface
 
-### Kilo CLI (`kilo_cli`)
+| Layer | What the engine puts there | Why it matters |
+|---|---|---|
+| `observed_delta` | Authoritative touched files, line-level `diff_stats`, bounded unified-diff `hunks` | The judge sees the change itself, not the maker's description of it |
+| `evidence_delta.claims` | Every implementer claim, marked **anchored**, **unanchored** or **contradicted** | "Tests pass" only counts if the cited command ran and passed |
+| `risk_delta` | Unreported changes, reported-but-unchanged files, contradicted claims, **churn** | Scope creep and growth without purpose show up as numbers |
+| `validation_delta` | What ran, what passed, what failed | Validation is a fact, not an opinion |
+| `findings_delta` | Finding status across iterations | Fixes must close findings, not move them |
+| `policy_delta` | Iteration and budget headroom | The loop knows when to stop |
 
-```bash
-# install per vendor docs
-kilo auth login
-kilo auth list
-kilo models
-kilo agent list
-```
+The checker is asked to cite a surface fact (`surface_ref`) for each finding,
+and the evidence verifier checks every cited file, line range and symbol
+against the workspace. The adjudicator sees those verification results and is
+told to reject findings that fail them, and findings that ask for work the
+objective does not need. The act stage is told
+that growth without a closed finding counts against it. An empty findings list
+is a valid, expected verdict.
 
-For Kilo, use model IDs and agent names that actually exist in your local
-environment. The examples below are realistic examples, not a guarantee that
-those exact IDs exist in your install.
+## 2. Different models, not more of the same model
 
----
+A model checking its own work, or its own family's, shares its blind spots. It
+will look at a failing change and find it reasonable, because that is the
+reasoning that produced it. Grind's default layout is the relay from the
+[Stop Merging Slop](https://danjsiegel.substack.com) talk:
+
+| Step | Role | Why |
+|---|---|---|
+| A smart model plans | `planner` | Architecture and decomposition need the most reasoning |
+| A cheap, fast model executes | `implementer`, `actor` | Writing code against an approved plan is throughput work |
+| A rival model family reviews | `checker`, `adjudicator` | Removes self-grading bias |
+
+`grind init` and `grind run` warn when a judge is the same model as the maker
+(self-review), or the same vendor family (same-family review).
+
+## 3. Chat history is not state
+
+You know this loop. Fix x. Now it's y. Fix y, then z, then q. Meanwhile x is
+still broken, and fixing z broke b. In a chat window nobody is keeping score,
+and you can't reconstruct what changed or why.
+
+Grind keeps score in its ledger:
+
+- **The objective never moves.** Every stage gets the original objective, not the latest tangent.
+- **Root findings are tracked.** The first actionable findings of a run are its root. Each surface carries the trail: what each fix cycle closed, what it newly found, and which root findings are still open. The act stage is told to fix root findings first and to report, not chase, problems outside its list.
+- **Rabbit holes hold the run.** When consecutive fix cycles keep producing new findings while root findings stay open (`execution.max_finding_drift`, default 2), the run stops with a `finding_drift` hold. You get the trail and a one-command rollback: `grind restore-checkpoint`.
+- **Regressions are named.** A validation command that passed earlier in the run and fails now is reported as a regression, not as just another failure.
+- **Every change is a checkpoint.** Baseline and pre-act snapshots let you go back to before the detour.
+
+## Why not just adversarial review?
+
+| | Adversarial review | Grind |
+|---|---|---|
+| Judge reads | The diff plus the maker's narrative | An engine-built surface; `fresh_context` strips the narrative entirely |
+| A finding is | An opinion | A claim tied to a surface fact, checked by the evidence verifier |
+| Loop stops when | The reviewer runs out of ideas, often never | Actionable set is empty, or iterations, budget, repeated findings or finding drift say stop |
+| Failure mode | Hardened until unmaintainable | Churn and unanchored claims are measured and fed back |
+| Same model judging itself | Common | Warned on at `init` and `run`; the default relay uses three different families |
 
 ## Install
 
 ```bash
-# From source (recommended during active development)
-uv sync --group dev
-uv run grind --version
-
-# Or install as a global tool
-uv tool install .
+uv tool install git+https://github.com/danjsiegel/grind
 grind --version
 ```
 
-If you are running `grind` from this source checkout against some other repository,
-invoke it from here and point it at the target repo with `--cwd /path/to/target-repo`.
-That target repo gets the `.grind/` directory, state DB, artifacts, and policy pack.
+Grind drives existing agent CLIs rather than reimplementing them. Use any mix:
 
-```bash
-uv run --project /path/to/grind grind init --cwd /path/to/target-repo
-uv run --project /path/to/grind grind verify-backend --cwd /path/to/target-repo --backend github_cli --role planner
-uv run --project /path/to/grind grind run --cwd /path/to/target-repo "your objective here"
-```
-
----
+| Backend | `provider` | Install and log in |
+|---|---|---|
+| Kilo (free models) | `kilo_cli` | install Kilo CLI, then `kilo auth login` |
+| Claude Code | `claude_cli` | install Claude Code, then run `claude` once to log in, or set `ANTHROPIC_API_KEY` |
+| GitHub Copilot CLI | `github_cli` | `gh auth login` with a Copilot entitlement |
 
 ## Quick start
 
 ```bash
-# 1. choose the repo you want Grind to operate on
-TARGET_REPO=/path/to/target-repo
-
-# 2. scaffold config + local storage directories + DuckDB schema in that repo
-uv run grind init --cwd "$TARGET_REPO"
-
-# 3. edit $TARGET_REPO/.grind/engine.yaml for your actual providers/models/agents
-
-# 4. verify backend readiness for that repo config
-uv run grind verify-backend --cwd "$TARGET_REPO" --backend github_cli --role planner
-uv run grind verify-backend --cwd "$TARGET_REPO" --backend kilo_cli --role checker
-
-# 5. create a stored run from an inline objective
-grind run --cwd "$TARGET_REPO" "Build the persistence layer and stop at plan review"
-
-# 6. or create a stored run from a handoff/spec file
-grind run --cwd "$TARGET_REPO" --objective-file /path/to/V1_1_HANDOFF.md
-
-# 7. inspect the stored ledger in the target repo
-grind status --cwd "$TARGET_REPO"
-grind findings --cwd "$TARGET_REPO"
-
-# 8. continue from operator hold
-grind resume --cwd "$TARGET_REPO" <run_id>
-
-# 9. restore the baseline workspace snapshot if needed
-grind restore-checkpoint --cwd "$TARGET_REPO" <run_id>
+cd your-repo
+grind init --preset relay       # Claude plans and adjudicates, a free model executes, a rival free model checks
+# or: grind init                # every role on free Kilo models, $0
+grind verify-backend            # probes only the backends your config uses
+grind run "Fix the off-by-one in pagination; uv run pytest tests -q must pass"
+grind status                    # the run holds at plan review
+grind approve <run_id> && grind resume <run_id>
+grind findings                  # verdicts, each with the surface fact it rests on
 ```
 
-Running `grind init --cwd "$TARGET_REPO"` creates these paths inside the target repo:
+### Model presets
 
-- `.grind/engine.yaml`
-- `.grind/policy/project.yaml`
-- `.grind/state/grind.duckdb`
-- `.grind/artifacts/`
-- `.grind/archive/`
+`grind init --preset <name>` writes `.grind/engine.yaml` with one of these layouts:
 
----
+| Preset | Planner | Makers (implementer, actor) | Judges (checker, adjudicator) | Cost |
+|---|---|---|---|---|
+| `relay` | Claude Code `opus` | `nemotron-3.5-lightning:free` | `intellect-4:free`, Claude Code `opus` | Claude for planning and verdicts only |
+| `free` (default) | `nemotron-3-ultra:free` | `kilo/kilo-auto/free` | `intellect-4:free`, `nemotron-3.5-super-vl:free` | $0 |
+| `claude` | Claude Code `opus` | Claude Code `sonnet` | Claude Code `opus` (warned: same family) | Claude |
+| `copilot` | Copilot | Kilo | same model as maker (warned: self-review) | Copilot |
 
-## Configuration
+`kilo-auto/free` is a router, so grind can't tell which family it picked. Use
+`relay`, or a named model, when independence matters.
 
-`grind init --cwd /path/to/target-repo` writes `/path/to/target-repo/.grind/engine.yaml`.
-That file is also used by `grind verify-backend --cwd /path/to/target-repo --role <role>`
-when you omit `--model`.
+Free catalogs change. Run `kilo models | grep :free` and `grind verify-backend`
+after editing. Claude Code judges run with `--tools Read,Grep,Glob`; writers get
+`--permission-mode acceptEdits` and no shell unless you list it in `allowed_tools`.
+Grind runs validation itself.
 
-If the target repo does not have `.grind/engine.yaml`, `grind run` and related commands
-fall back to built-in defaults for that target repo. `grind init --cwd ...` is still the
-recommended path because it scaffolds an editable engine config and the default policy pack
-where the target repo will actually store its run state.
+## What else is in the box
 
-```yaml
-# .grind/engine.yaml
-state:
-  kind: duckdb
-  path: .grind/state/grind.duckdb
+- **DuckDB ledger** for runs, stages, artifacts, validations, findings, dispositions, model calls and operator actions.
+- **Operator holds** with evidence-first briefs: `plan_review`, `validation_blocked`, `scope_expansion`, `finding_drift`, `diminishing_returns`, `merge_conflict` and others.
+- **Isolated worktrees** per run, with optional fan-out into non-overlapping task branches.
+- **Consensus adjudication** with per-member model overrides for high-severity findings.
+- **Quack** shared state for multiple workers on one ledger, **LanceDB** retrieval for planning context, and retention and pruning.
+- `grind survey`, `grind debrief`, `grind export-task`, `grind session-bridge` for history, audit reports and AgentsView correlation.
 
-artifacts:
-  root: .grind/artifacts
+Full configuration and command reference: [docs/reference.md](docs/reference.md).
 
-retention:
-  mode: manual
-  export_root: .grind/archive
-  keep_artifacts_days:
+## Not done yet
 
-validation:
-  commands:
-    - uv run pytest tests -q
-  stop_on_failure: true
+- Symbol, dependency and invariant graphs on the surface. The tables exist, but `unsupported_checks` says so honestly.
+- Arithmetic validation signals (timings, failure sets, JUnit) as first-class surface facts.
+- Concurrent fan-out (sequential in 0.x), object-store artifacts, OpenTelemetry.
 
-models:
-  planner:
-    provider: github_cli
-    model: claude-sonnet-4.6
+## Background
 
-  implementer:
-    provider: kilo_cli
-    model: kilo/anthropic/claude-sonnet-4.6
-    agent: code
-    variant: thinking
+Grind came out of building a real-time anomaly platform on a $0 budget, which
+got rebuilt from the ground up four times. Frontier models kept un-fixing
+established fixes, declared smoking guns whose fixes did collateral damage,
+and wrote tests that validated their own mistakes. The talk
+*Stop Merging Slop: Why I Built an Agent Orchestrator to Ship an 8μs Nervous
+System* walks through it, and there's a longer write-up on
+[danjsiegel.substack.com](https://danjsiegel.substack.com).
 
-  checker:
-    provider: kilo_cli
-    model: kilo/anthropic/claude-sonnet-4.6
-    agent: ask
-    variant: instant
+## Prior art and credit
 
-  adjudicator:
-    provider: github_cli
-    model: claude-sonnet-4.6
-```
+Grind started as a shell script for my own work. The stage, gate and
+fresh-context vocabulary owes a lot to [Spacedock](https://spacedock.md/),
+which is about putting human judgement at the right gates. Grind's focus is
+narrower: what the judge is allowed to look at.
 
-Fields per role entry:
-
-| Field | Required | Description |
-|---|---|---|
-| `provider` | yes | `github_cli` or `kilo_cli` |
-| `model` | yes | provider-native model identifier accepted by that backend CLI |
-| `agent` | no | Kilo agent name; if supplied, `kilo_cli.agent_presence` will verify it |
-| `variant` | no | stored in resolved identity today; intended for runtime/profile selection |
-
-Storage fields:
-
-| Field | Required | Description |
-|---|---|---|
-| `state.kind` | yes | currently `duckdb` |
-| `state.path` | yes | canonical ledger path; default `.grind/state/grind.duckdb` |
-| `artifacts.root` | yes | local artifact root; default `.grind/artifacts` |
-| `retention.mode` | yes | currently `manual`; Grind does not auto-prune, but `grind prune` can remove old terminal runs and their artifacts |
-| `retention.export_root` | yes | reserved for future archive/export flows |
-| `retention.keep_artifacts_days` | no | placeholder for future policy-driven retention |
-| `validation.commands` | yes | shell commands run by `grind resume` during the validation slice |
-| `validation.stop_on_failure` | yes | stop after the first failing validation command |
-
----
-
-## Commands
-
-### `grind init`
-
-Initialize the local engine workspace.
+## Development
 
 ```bash
-grind init
-grind init --cwd /path/to/target-repo
-grind init --force
-```
-
-Use `--cwd` when Grind is operating on a repo other than the one you launched the
-command from. This creates the config file, storage directories, and applies the
-DuckDB schema migrations in the target repo.
-
-### `grind verify-backend`
-
-Checks that backend CLIs are installed, authenticated, and ready for model-bound
-execution.
-
-```bash
-# verify all configured backends
-grind verify-backend
-
-# verify one backend explicitly
-grind verify-backend --cwd /path/to/target-repo --backend github_cli
-grind verify-backend --cwd /path/to/target-repo --backend kilo_cli
-
-# verify a real GitHub CLI model
-grind verify-backend --cwd /path/to/target-repo --backend github_cli --model claude-sonnet-4.6
-
-# verify a Kilo model/agent combination
-grind verify-backend --cwd /path/to/target-repo --backend kilo_cli --model kilo/anthropic/claude-sonnet-4.6 --agent code --variant thinking
-
-# resolve model settings from .grind/engine.yaml
-grind verify-backend --cwd /path/to/target-repo --backend github_cli --role planner
-grind verify-backend --cwd /path/to/target-repo --backend kilo_cli --role checker
-
-# fail if skipped probes would otherwise be treated as not-applicable
-grind verify-backend --strict
-
-# machine-readable output
-grind verify-backend --json
-```
-
-Exit codes: `0` all required probes passed, `1` a required probe failed, `2`
-configuration error or inconclusive result.
-
-### `grind run`
-
-Create a real stored run in DuckDB.
-
-```bash
-# inline objective
-grind run --cwd /path/to/target-repo "Run the Kepler handoff benchmark"
-
-# objective from file
-grind run --cwd /path/to/target-repo --objective-file /path/to/V1_1_HANDOFF.md
-
-# machine-readable output
-grind run --cwd /path/to/target-repo --objective-file /path/to/V1_1_HANDOFF.md --json
-```
-
-Current behavior of `grind run`:
-
-- creates a `runs` row
-- creates a single `tasks` row
-- captures a baseline `workspace_checkpoints` row and checkpoint artifact
-- invokes the configured planner backend and persists planning prompt/response artifacts
-- creates a completed planning stage and plan review artifact
-- records `created -> planning -> plan_review -> awaiting_operator` transitions
-- leaves the run in `awaiting_operator` with `operator_status = hold`
-
-### `grind resume`
-
-Resume a held run after operator review.
-
-```bash
-# continue the latest held run path
-grind resume --cwd /path/to/target-repo <run_id>
-
-# restore the selected checkpoint before validation
-grind resume --cwd /path/to/target-repo <run_id> --restore-checkpoint
-
-# restore a specific checkpoint before validation
-grind resume --cwd /path/to/target-repo <run_id> --restore-checkpoint --checkpoint-id <checkpoint_id>
-
-# machine-readable output
-grind resume --cwd /path/to/target-repo <run_id> --json
-```
-
-Current behavior of `grind resume`:
-
-- records an operator `resume` action
-- optionally restores a stored checkpoint artifact into the workspace
-- runs a real implementer-backed `doing` stage and persists prompt/response/output artifacts
-- transitions the run through `plan_ready`, `doing`, `awaiting_validation`, and `validating`
-- runs the configured `validation.commands`
-- persists validation stdout/stderr artifacts and `validations` rows
-- builds a `difference_surface` artifact and a `semantic_audit_report` artifact during `semantic_auditing`
-- invokes real checker and adjudicator stages after validation passes
-- captures a `pre_act` checkpoint and runs a real implementer-backed `acting` stage when adjudicated blockers remain
-- returns to `awaiting_operator` on validation failure or unresolved post-act blockers
-- completes the run when the adjudicated actionable set is empty
-
-### `grind restore-checkpoint`
-
-Restore the latest or specified checkpoint artifact into the workspace.
-
-```bash
-grind restore-checkpoint --cwd /path/to/target-repo <run_id>
-grind restore-checkpoint --cwd /path/to/target-repo <run_id> --checkpoint-id <checkpoint_id>
-grind restore-checkpoint --cwd /path/to/target-repo <run_id> --json
-```
-
-### `grind status`
-
-Summarize the latest run or a specific run directly from DuckDB.
-
-```bash
-grind status --cwd /path/to/target-repo
-grind status --cwd /path/to/target-repo --run-id <run_id>
-grind status --cwd /path/to/target-repo --json
-```
-
-### `grind findings`
-
-List stored findings for the latest run or a specific run.
-
-```bash
-grind findings --cwd /path/to/target-repo
-grind findings --cwd /path/to/target-repo --run-id <run_id>
-grind findings --cwd /path/to/target-repo --json
-```
-
----
-
-## Persistence layout
-
-The local canonical ledger is DuckDB.
-
-- DB path: `.grind/state/grind.duckdb`
-- Artifacts root: `.grind/artifacts`
-- Export root: `.grind/archive`
-
-The ledger currently stores:
-
-- runs
-- tasks
-- stages
-- transitions
-- artifacts
-- findings
-- dispositions
-- workspace checkpoints
-- validations
-- operator actions
-
-Retention posture is currently manual. Grind does not auto-delete ledger rows or
-artifact history, but you can explicitly prune old terminal runs with
-`grind prune --keep-last N`.
-
----
-
-## Project layout
-
-```text
-src/grind/
-  cli.py               # grind init, grind run, grind verify-backend
-  config.py            # engine config loading and default config rendering
-  artifacts/
-    store.py           # local artifact writer
-  engine/
-    orchestrator.py    # stored-run orchestration with planning/do/validate/audit/check/act slices
-    state_machine.py   # RunState transition rules
-  models/              # Pydantic domain models and ledger record models
-  state/
-    migrations/        # DuckDB schema migrations
-    repositories.py    # typed DuckDB repositories
-    store.py           # bootstrap/open helpers
-  verification/        # backend probe infrastructure
-tests/
-```
-
-## Tests
-
-```bash
+uv sync --group dev
 uv run pytest
 ```
 
+MIT licensed.

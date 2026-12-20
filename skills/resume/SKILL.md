@@ -1,3 +1,9 @@
+---
+name: resume
+description: Resume a held grind run, routing by hold type (validation_blocked, diminishing_returns, scope_expansion, ...).
+argument-hint: "[run_id]"
+---
+
 # /grind:resume
 
 Resume a held run after an operator hold.
@@ -8,11 +14,11 @@ Resume a held run after an operator hold.
 
 ## Steps
 
-1. If no `run_id` provided, get current run from `uv run grind status --json`.
+1. If no `run_id` provided, get current run from `grind status --json`.
 
 2. Check the current hold type:
    ```
-   uv run grind hold-reason <run_id> --json
+   grind hold-reason <run_id> --json
    ```
 
    Handle by hold type:
@@ -25,7 +31,7 @@ Resume a held run after an operator hold.
 
 3. For holds that are safe to resume directly:
    ```
-   uv run grind resume <run_id> --json
+   grind resume <run_id> --json
    ```
    While running, tell the user what stage is executing.
 

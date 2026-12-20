@@ -65,6 +65,12 @@ def invoke_text_prompt(
             completed.stderr or completed.stdout or "model invocation failed",
             result=result,
         )
+    if profile.provider == "claude_cli" and provider_metadata.get("is_error"):
+        # Claude Code can exit 0 and still report an API/auth failure in-band.
+        raise ModelInvocationError(
+            str(provider_metadata.get("error_text") or "claude reported is_error=true"),
+            result=result,
+        )
     return result
 
 
@@ -118,21 +124,52 @@ def extract_json_output(stdout: str) -> Any:
     return parsed
 
 
-def _build_command(profile: ModelProfileConfig, *, prompt: str) -> list[str]:
-    if profile.provider == "github_cli":
-        return [
-            "gh",
-            "copilot",
-            "--",
-            "--prompt",
-            prompt,
-            "--model",
-            profile.model,
-            "--output-format",
-            "json",
-            "--allow-all-tools",
-        ]
+CLAUDE_READ_ONLY_TOOLS = "Read,Grep,Glob"
 
+
+def _build_command(profile: ModelProfileConfig, *, prompt: str) -> list[str]:
+    builder = _COMMAND_BUILDERS.get(profile.provider)
+    if builder is None:
+        raise ModelInvocationError(f"unsupported provider: {profile.provider}")
+    return builder(profile, prompt)
+
+
+def _build_claude_command(profile: ModelProfileConfig, prompt: str) -> list[str]:
+    """Claude Code headless.  Writers get file edits; judges get read-only tools.
+
+    Grind runs validation commands itself, so no role is granted shell access
+    unless the profile lists it in allowed_tools.
+    """
+    command = ["claude", "-p", prompt, "--model", profile.model, "--output-format", "json"]
+    if (profile.agent or "code") == "code":
+        command.extend(["--permission-mode", "acceptEdits"])
+        if profile.allowed_tools:
+            command.extend(["--allowedTools", ",".join(profile.allowed_tools)])
+    else:
+        command.extend(["--permission-mode", "dontAsk", "--tools", CLAUDE_READ_ONLY_TOOLS])
+    if profile.variant:
+        command.extend(["--effort", profile.variant])
+    if profile.max_turns:
+        command.extend(["--max-turns", str(profile.max_turns)])
+    return command
+
+
+def _build_github_command(profile: ModelProfileConfig, prompt: str) -> list[str]:
+    return [
+        "gh",
+        "copilot",
+        "--",
+        "--prompt",
+        prompt,
+        "--model",
+        profile.model,
+        "--output-format",
+        "json",
+        "--allow-all-tools",
+    ]
+
+
+def _build_kilo_command(profile: ModelProfileConfig, prompt: str) -> list[str]:
     command = [
         "kilo",
         "run",
@@ -148,6 +185,13 @@ def _build_command(profile: ModelProfileConfig, *, prompt: str) -> list[str]:
         command.extend(["--variant", profile.variant])
     command.append(prompt)
     return command
+
+
+_COMMAND_BUILDERS = {
+    "github_cli": _build_github_command,
+    "kilo_cli": _build_kilo_command,
+    "claude_cli": _build_claude_command,
+}
 
 
 def _parse_json_maybe(payload: str) -> Any | None:
@@ -216,6 +260,9 @@ def _extract_text_values(value: Any) -> list[str]:
         return output
     if isinstance(value, dict):
         output: list[str] = []
+        if isinstance(value.get("result"), str) and "session_id" in value:
+            # Claude Code --output-format json: the final answer is `result`.
+            return [value["result"]]
         for key in ("output_text", "text", "content", "message", "plan"):
             if key in value:
                 output.extend(_extract_text_values(value[key]))
@@ -239,7 +286,32 @@ def _extract_provider_metadata(provider: str, stdout: str) -> dict[str, Any]:
         return _extract_github_cli_metadata(parsed)
     if provider == "kilo_cli":
         return _extract_kilo_cli_metadata(parsed)
+    if provider == "claude_cli":
+        return _extract_claude_cli_metadata(parsed)
     return _extract_generic_metadata(parsed)
+
+
+def _extract_claude_cli_metadata(parsed: Any) -> dict[str, Any]:
+    if not isinstance(parsed, dict):
+        return _extract_generic_metadata(parsed)
+    usage = parsed.get("usage") if isinstance(parsed.get("usage"), dict) else {}
+    metadata: dict[str, Any] = {
+        "estimated_cost_usd": _coerce_decimal(parsed.get("total_cost_usd")),
+        "input_tokens": _coerce_int(usage.get("input_tokens")),
+        "output_tokens": _coerce_int(usage.get("output_tokens")),
+        "is_error": bool(parsed.get("is_error")),
+        "session_id": parsed.get("session_id"),
+        "subtype": parsed.get("subtype"),
+    }
+    if metadata["is_error"]:
+        metadata["error_text"] = parsed.get("result")
+    model_usage = parsed.get("modelUsage")
+    if isinstance(model_usage, dict) and model_usage:
+        metadata["reported_model"] = ",".join(sorted(model_usage))
+    denials = parsed.get("permission_denials")
+    if denials:
+        metadata["permission_denials"] = denials
+    return metadata
 
 
 def _extract_github_cli_metadata(parsed: Any) -> dict[str, Any]:
