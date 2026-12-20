@@ -8,7 +8,7 @@ import yaml
 from grind.cli import main
 from grind.config import load_engine_config
 from grind.models import OperatorActionType
-from grind.providers import ModelInvocationResult
+from grind.providers import ModelInvocationError, ModelInvocationResult
 from grind.retrieval import LanceDBRetrievalService
 from grind.retrieval.embeddings import EmbeddingBatchResult
 from grind.state import bootstrap_state_store, open_state_store
@@ -2756,3 +2756,56 @@ def test_resume_holds_on_finding_drift_when_fixes_chase_new_problems(tmp_path: P
     assert [item["title"] for item in context["root_open"]] == ["Original bug x"]
     assert context["drift_streak"] == 2
     assert [len(step["new"]) for step in context["steps"]] == [1, 1, 1]
+
+
+def test_backend_failure_holds_and_resume_retries_do_stage(tmp_path: Path, monkeypatch, capsys) -> None:
+    """Regression: an expired Kilo login during the do stage marked the run failed (terminal)."""
+    main(["init", "--cwd", str(tmp_path)])
+    capsys.readouterr()
+    backend_up = {"value": False}
+
+    def model_response(prompt: str) -> ModelInvocationResult:
+        if prompt.startswith("You are planning a grind task"):
+            return ModelInvocationResult(command=["p"], stdout='{"plan":"do it"}', stderr="", returncode=0)
+        if prompt.startswith("You are the do stage implementer"):
+            if not backend_up["value"]:
+                failed = ModelInvocationResult(command=["kilo"], stdout="", stderr="You need to sign up to keep going.", returncode=1)
+                raise ModelInvocationError("You need to sign up to keep going.", result=failed)
+            return ModelInvocationResult(
+                command=["d"],
+                stdout='{"touched_files":[],"touched_symbols":[],"validation_hints":[],"claims_made":[],"open_uncertainties":[],"artifact_refs":[]}',
+                stderr="",
+                returncode=0,
+            )
+        if prompt.startswith("You are the checker stage"):
+            return ModelInvocationResult(command=["c"], stdout='{"summary":"clean","findings":[]}', stderr="", returncode=0)
+        if prompt.startswith("You are the adjudicator stage"):
+            return ModelInvocationResult(command=["j"], stdout='{"summary":"clean","dispositions":[]}', stderr="", returncode=0)
+        raise AssertionError(f"unexpected prompt: {prompt[:80]}")
+
+    monkeypatch.setattr(
+        "grind.engine.orchestrator.invoke_text_prompt",
+        lambda profile, *, prompt, cwd, timeout_seconds=300: model_response(prompt),
+    )
+    monkeypatch.setattr(
+        "grind.engine.orchestrator.run_validation_commands",
+        lambda cwd, commands, *, stop_on_failure, timeout_seconds: [
+            _validation_result(commands, returncode=0, stdout="passed", stderr="")
+        ],
+    )
+
+    main(["run", "do it", "--cwd", str(tmp_path), "--json"])
+    run_id = json.loads(capsys.readouterr().out)["run_id"]
+    assert main(["approve", run_id, "--cwd", str(tmp_path), "--json"]) == 0
+    capsys.readouterr()
+
+    assert main(["resume", run_id, "--cwd", str(tmp_path), "--json"]) == 0
+    held = json.loads(capsys.readouterr().out)
+    assert held["final_state"] == "awaiting_operator"
+    assert held["hold_type"] == "backend_unavailable"
+    assert "sign up" in held["hold_context"]["error"]
+
+    backend_up["value"] = True
+    assert main(["resume", run_id, "--cwd", str(tmp_path), "--json"]) == 0
+    done = json.loads(capsys.readouterr().out)
+    assert done["final_state"] == "completed"

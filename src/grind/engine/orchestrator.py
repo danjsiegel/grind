@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import secrets
 import socket
+import subprocess
 
 from pydantic import BaseModel, Field
 
@@ -829,6 +830,12 @@ class MinimalOrchestrator:
                 run.current_hold_type == HoldType.PLAN_REVIEW
                 or (hold_transition is None or hold_transition.from_state == RunState.PLAN_REVIEW)
             )
+            
+            retrying_do_after_backend_hold = (
+                run.current_hold_type == HoldType.BACKEND_UNAVAILABLE
+                and hold_transition is not None
+                and hold_transition.from_state == RunState.DOING
+            )
 
             def make_resume_outcome(
                 *,
@@ -924,13 +931,17 @@ class MinimalOrchestrator:
                                         run_id, _session_run_branch, run_cwd,
                                     )
 
-                    if resuming_from_plan_review:
+                    if resuming_from_plan_review or retrying_do_after_backend_hold:
                         self._transition(
                             store=store,
                             run_id=run_id,
                             from_state=RunState.AWAITING_OPERATOR,
                             to_state=RunState.PLAN_READY,
-                            reason="operator approved plan review",
+                            reason=(
+                                "operator approved plan review"
+                                if resuming_from_plan_review
+                                else "operator resumed after backend_unavailable; retrying do stage"
+                            ),
                             operator_status=OperatorStatus.NONE,
                         )
                         self._transition(
@@ -1024,6 +1035,12 @@ class MinimalOrchestrator:
                                 operator_status=OperatorStatus.HOLD,
                             )
                         except ValueError as error:
+                            if self._hold_on_backend_failure(store=store, run_id=run_id, task=task, from_state=RunState.DOING, error=error):
+                                return make_resume_outcome(
+                                    validation_stage_id="",
+                                    final_state=RunState.AWAITING_OPERATOR,
+                                    operator_status=OperatorStatus.HOLD,
+                                )
                             self._transition(
                                 store=store,
                                 run_id=run_id,
@@ -1344,6 +1361,12 @@ class MinimalOrchestrator:
                                 run_cwd=run_cwd if run_cwd != self.cwd else None,
                             )
                         except ValueError as error:
+                            if self._hold_on_backend_failure(store=store, run_id=run_id, task=task, from_state=RunState.ACTING, error=error):
+                                return make_resume_outcome(
+                                    validation_stage_id=validation_stage_id,
+                                    final_state=RunState.AWAITING_OPERATOR,
+                                    operator_status=OperatorStatus.HOLD,
+                                )
                             self._transition(
                                 store=store,
                                 run_id=run_id,
@@ -2998,6 +3021,8 @@ class MinimalOrchestrator:
                 run_cwd=run_cwd,
             )
         except ValueError as error:
+            if self._hold_on_backend_failure(store=store, run_id=run.run_id, task=task, from_state=RunState.CHECKING, error=error):
+                return "hold", validation_stage_id, []
             self._transition(
                 store=store,
                 run_id=run.run_id,
@@ -3028,6 +3053,8 @@ class MinimalOrchestrator:
                 run_cwd=run_cwd,
             )
         except ValueError as error:
+            if self._hold_on_backend_failure(store=store, run_id=run.run_id, task=task, from_state=RunState.ADJUDICATING, error=error):
+                return "hold", validation_stage_id, []
             self._transition(
                 store=store,
                 run_id=run.run_id,
@@ -4500,6 +4527,38 @@ class MinimalOrchestrator:
             if not is_safe:
                 violations.append(f)
         return violations
+
+    def _hold_on_backend_failure(
+        self,
+        *,
+        store: object,
+        run_id: str,
+        task: Task,
+        from_state: RunState,
+        error: BaseException,
+    ) -> bool:
+        """Hold (not fail) when a stage died because its model backend did.
+
+        An expired login, an exhausted free quota or a timeout says nothing about
+        the change itself.  Failing the run would strand the approved plan and
+        checkpoints; holding lets the operator fix the backend and resume.
+        """
+        cause = error.__cause__ if error.__cause__ is not None else error
+        if not isinstance(cause, (ModelInvocationError, subprocess.TimeoutExpired)):
+            return False
+        message = str(cause).strip().splitlines()[0][:300] if str(cause).strip() else type(cause).__name__
+        self._transition(
+            store=store,
+            run_id=run_id,
+            from_state=from_state,
+            to_state=RunState.AWAITING_OPERATOR,
+            reason=f"{HoldType.BACKEND_UNAVAILABLE.value}: {from_state.value} backend failed: {message}",
+            operator_status=OperatorStatus.HOLD,
+            hold_type=HoldType.BACKEND_UNAVAILABLE,
+            hold_context={"stage": from_state.value, "error": message},
+        )
+        store.tasks.update_status(task.task_id, status=TaskStatus.IN_PROGRESS.value)
+        return True
 
     def _finding_trail(self, *, store: object, run_id: str, through_iteration: int) -> dict[str, object]:
         """The run's finding lineage: where it started, what each fix cycle added and closed.

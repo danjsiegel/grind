@@ -109,3 +109,18 @@ Trailing transcript that should not be treated as the plan.
 """
 
     assert extract_text_output(stdout).strip() == plan.strip()
+
+def test_copilot_event_stream_yields_only_the_final_assistant_message() -> None:
+    """Regression: grind pasted Copilot 1.0.129's whole event stream into the plan."""
+    from pathlib import Path as _Path
+
+    from grind.providers.runtime import extract_json_output, extract_text_output
+
+    stdout = (_Path(__file__).parent / "fixtures" / "copilot_1_0_129_stream.jsonl").read_text(encoding="utf-8")
+    text = extract_text_output(stdout)
+
+    assert "session.start" not in text
+    assert "You are planning a grind task" not in text
+    assert "not the answer" not in text
+    assert text.startswith("Both bugs confirmed.")
+    assert "Bug 1" in extract_json_output(stdout)["plan"]

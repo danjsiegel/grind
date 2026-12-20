@@ -183,6 +183,7 @@ class HoldType(StrEnum):
     INVARIANT_BASELINE_CONFLICT = "invariant_baseline_conflict"
     DIMINISHING_RETURNS = "diminishing_returns"
     FINDING_DRIFT = "finding_drift"
+    BACKEND_UNAVAILABLE = "backend_unavailable"
     CHECKPOINT_UNAVAILABLE = "checkpoint_unavailable"
     MAX_CHECK_ACT_CYCLES = "max_check_act_cycles"
     # Worktree fleet holds (V8)

@@ -267,6 +267,8 @@ def kilo_json_smoke_probe(request: VerificationRequest) -> ProbeResult:
         upstream = _kilo_error_message(completed.stdout)
         if upstream:
             reason = f"kilo reported: {upstream}"
+        elif "timed out" in completed.stderr:
+            reason = "JSON smoke probe timed out after 60s (slow or degraded free model?)"
     return build_probe_result(
         request,
         "kilo_cli.json_smoke",

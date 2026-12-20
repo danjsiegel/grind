@@ -79,6 +79,10 @@ def extract_text_output(stdout: str) -> str:
     if not stripped:
         return ""
 
+    final_message = _copilot_final_message(stripped)
+    if final_message is not None:
+        return final_message
+
     parsed = _parse_direct_json_maybe(stripped)
     if parsed is None:
         embedded = _extract_embedded_json_candidate(stripped)
@@ -95,6 +99,35 @@ def extract_text_output(stdout: str) -> str:
     return stripped
 
 
+def _copilot_final_message(payload: str) -> str | None:
+    """Final answer from a GitHub Copilot CLI JSONL event stream.
+
+    Copilot >= 1.0 streams session, reasoning, tool and delta events.  Only the
+    last non-empty ``assistant.message`` is the model's answer; everything else
+    (the echoed prompt, tool calls, reasoning) must not leak into the result.
+    Lines that are not JSON are skipped rather than failing the whole parse.
+    """
+    final: str | None = None
+    saw_stream = False
+    for line in payload.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        if event.get("type") == "assistant.message":
+            saw_stream = True
+            data = event.get("data")
+            content = data.get("content") if isinstance(data, dict) else None
+            if isinstance(content, str) and content.strip():
+                final = content
+    return final.strip() if saw_stream and final is not None else None
+
+
 def extract_json_output(stdout: str) -> Any:
     payload = extract_text_output(stdout)
     if not payload:
@@ -102,7 +135,7 @@ def extract_json_output(stdout: str) -> Any:
     try:
         parsed = json.loads(payload)
     except json.JSONDecodeError as error:
-        embedded = _extract_embedded_json_candidate(stdout)
+        embedded = _extract_embedded_json_candidate(payload) or _extract_embedded_json_candidate(stdout)
         if embedded is not None:
             try:
                 parsed = json.loads(embedded)

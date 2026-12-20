@@ -322,6 +322,7 @@ _HOLD_TYPE_LABELS: dict[str, str] = {
     "budget_exceeded": "BUDGET EXCEEDED",
     "diminishing_returns": "DIMINISHING RETURNS",
     "finding_drift": "RABBIT HOLE",
+    "backend_unavailable": "BACKEND UNAVAILABLE",
     "max_check_act_cycles": "CHECK→ACT CYCLE LIMIT",
     "critical_disagreement": "CRITICAL DISAGREEMENT",
     "lease_conflict": "LEASE CONFLICT",
@@ -369,6 +370,8 @@ def _hold_direction(hold_type: str | None, context: dict[str, object]) -> str:
             f"Iteration {context.get('iteration')}: {n} finding{'s' if n != 1 else ''} "
             "repeated unchanged from prior cycle"
         )
+    if hold_type == "backend_unavailable":
+        return f"{context.get('stage', 'a')} stage could not reach its model: {context.get('error', 'unknown error')}"
     if hold_type == "finding_drift":
         root_open = context.get("root_open", [])
         n = len(root_open) if isinstance(root_open, list) else 0
@@ -415,6 +418,8 @@ def _hold_recommendation(hold_type: str | None) -> str:
         return "extend or abort — raise cost limit or terminate the run"
     if hold_type == "diminishing_returns":
         return "reject — same findings persist; diagnose root cause before retrying"
+    if hold_type == "backend_unavailable":
+        return "fix the backend (grind verify-backend), then grind resume to retry the stage"
     if hold_type == "finding_drift":
         return "stop — restore the pre-act checkpoint or replan around the root findings"
     if hold_type == "critical_disagreement":
