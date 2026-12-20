@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -69,6 +70,7 @@ class QuackConnection:
 
 
 LOCAL_QUACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
+DEFAULT_QUACK_PORT = 9494  # the port quack_serve binds when the URI names none
 MIGRATIONS_DIR = Path(__file__).with_name("migrations")
 
 
@@ -85,6 +87,27 @@ def is_local_quack_uri(uri: str) -> bool:
     elif ":" in target:
         host = target.rsplit(":", 1)[0]
     return host in LOCAL_QUACK_HOSTS
+
+
+def _local_quack_address(uri: str) -> tuple[str, int]:
+    target = uri[len("quack:") :]
+    if target.startswith("["):
+        closing = target.find("]")
+        host, rest = target[1:closing], target[closing + 1 :]
+        port = rest[1:] if rest.startswith(":") else ""
+    elif ":" in target:
+        host, port = target.rsplit(":", 1)
+    else:
+        host, port = target, ""
+    return host, int(port) if port.isdigit() else DEFAULT_QUACK_PORT
+
+
+def _port_in_use(host: str, port: int) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=0.5):
+            return True
+    except OSError:
+        return False
 
 
 def local_quack_runtime_dir(database_path: Path) -> Path:
@@ -126,6 +149,17 @@ def ensure_local_quack_server(
             token = existing.get("auth_token")
             if isinstance(token, str) and token:
                 return token
+
+    # Quack servers can share a listening port, and a client then reaches an
+    # arbitrary one of them: a second server would make this project's token
+    # fail at random against another project's server. Refuse instead.
+    host, port = _local_quack_address(uri)
+    if _port_in_use(host, port):
+        raise QuackConnectionError(
+            f"another process is already listening on {host}:{port}, so a Quack server for "
+            f"{normalized_database_path} cannot start at {uri}. Stop it (lsof -nP -iTCP:{port} "
+            "-sTCP:LISTEN) or give this project its own port in state.db_uri, e.g. quack:localhost:9495."
+        )
 
     log_path = runtime_dir / "server.log"
     with log_path.open("a", encoding="utf-8") as handle:

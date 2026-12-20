@@ -23,6 +23,8 @@ from grind.verification.models import (
 )
 from grind.verification.service import DefaultBackendVerifier
 
+from conftest import QUACK_AUTOSTART_MODULES
+
 
 def _model_response_for_prompt(prompt: str) -> ModelInvocationResult:
     if prompt.startswith("You are planning a grind task"):
@@ -521,10 +523,8 @@ def test_auto_prune_skips_quack_transport_delete_failures(tmp_path: Path, monkey
     remote_path = tmp_path / "remote.duckdb"
     bootstrap_state_store(remote_path, db_uri=str(remote_path))
     monkeypatch.setenv("GRIND_DB_TOKEN", "test-token")
-    monkeypatch.setattr(
-        "grind.state.store.ensure_local_quack_server",
-        lambda path, uri: "test-token",
-    )
+    for module in QUACK_AUTOSTART_MODULES:
+        monkeypatch.setattr(f"{module}.ensure_local_quack_server", lambda path, uri: "test-token")
     monkeypatch.setattr(
         "grind.state.store.quack_connect",
         lambda uri, token, **kw: __import__("duckdb").connect(str(remote_path)),

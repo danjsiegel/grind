@@ -110,7 +110,13 @@ Trailing transcript that should not be treated as the plan.
 
     assert extract_text_output(stdout).strip() == plan.strip()
 
-def test_copilot_event_stream_yields_only_the_final_assistant_message() -> None:
+def test_coerce_int_returns_none_for_inf_and_nan(monkeypatch) -> None:
+    from grind.providers.runtime import _coerce_int
+
+    assert _coerce_int(float("inf")) is None
+    assert _coerce_int(float("-inf")) is None
+    assert _coerce_int(float("nan")) is None
+    assert _coerce_int(1.5) == 1
     """Regression: grind pasted Copilot 1.0.129's whole event stream into the plan."""
     from pathlib import Path as _Path
 

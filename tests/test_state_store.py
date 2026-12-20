@@ -379,3 +379,27 @@ def test_ensure_local_quack_server_reuses_relative_source_db_path(tmp_path: Path
     token = ensure_local_quack_server(database_path, "quack:localhost")
 
     assert token == "relative-token"
+
+
+def test_ensure_local_quack_server_refuses_port_already_in_use(tmp_path: Path, monkeypatch) -> None:
+    """A second Quack server can bind a port another server already holds; clients
+    then reach either one, and this project's token fails against the other."""
+    import socket
+
+    import pytest
+
+    from grind.state.quack import QuackConnectionError, _local_quack_address
+
+    assert _local_quack_address("quack:localhost") == ("localhost", 9494)
+    assert _local_quack_address("quack:localhost:19601") == ("localhost", 19601)
+    assert _local_quack_address("quack:[::1]:9600") == ("::1", 9600)
+
+    def no_spawn(*args, **kwargs):
+        raise AssertionError("must not start a second server on a busy port")
+
+    monkeypatch.setattr("grind.state.quack.subprocess.Popen", no_spawn)
+    with socket.create_server(("localhost", 0)) as other_server:
+        port = other_server.getsockname()[1]
+        database_path = tmp_path / ".grind" / "state" / "grind.duckdb"
+        with pytest.raises(QuackConnectionError, match=f"already listening on localhost:{port}"):
+            ensure_local_quack_server(database_path, f"quack:localhost:{port}")

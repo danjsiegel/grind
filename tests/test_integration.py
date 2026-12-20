@@ -15,6 +15,16 @@ from grind.providers import ModelInvocationResult
 from grind.state import bootstrap_state_store, open_state_store
 from grind.state.quack import QuackConnectionError
 
+from conftest import QUACK_AUTOSTART_MODULES
+
+
+def _free_port() -> int:
+    import socket
+
+    with socket.socket(socket.AF_INET6) as probe:
+        probe.bind(("::1", 0))
+        return probe.getsockname()[1]
+
 
 def _patch_quack_route(monkeypatch, tmp_path: Path) -> None:
     remote_path = tmp_path / "remote.duckdb"
@@ -24,7 +34,8 @@ def _patch_quack_route(monkeypatch, tmp_path: Path) -> None:
         bootstrap_state_store(remote_path, db_uri=str(remote_path))
         return "test-token"
 
-    monkeypatch.setattr("grind.state.store.ensure_local_quack_server", fake_ensure_local_quack_server)
+    for module in QUACK_AUTOSTART_MODULES:
+        monkeypatch.setattr(f"{module}.ensure_local_quack_server", fake_ensure_local_quack_server)
     monkeypatch.setattr(
         "grind.state.store.quack_connect",
         lambda uri, token, **kw: duckdb.connect(str(remote_path)),
@@ -241,7 +252,7 @@ def test_quack_live_server_shared_state_e2e(tmp_path: Path) -> None:
 
     db_path = tmp_path / ".grind" / "state" / "grind.duckdb"
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    uri = "quack:localhost:19601"
+    uri = f"quack:localhost:{_free_port()}"
 
     token = ensure_local_quack_server(db_path, uri)
     assert token, "server must return an auth token"
@@ -517,7 +528,7 @@ def test_run_full_workflow_on_quack(tmp_path: Path, monkeypatch, capsys) -> None
     """
     from grind.state.quack import ensure_local_quack_server, quack_connect
 
-    uri = "quack:localhost:19602"
+    uri = f"quack:localhost:{_free_port()}"
 
     # Only mock model invocation; all Quack infrastructure is real.
     monkeypatch.setattr(

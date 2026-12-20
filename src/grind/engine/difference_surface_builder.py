@@ -447,13 +447,16 @@ def _snapshot_tarball(snapshot_path: Path, *, scope_excludes: Sequence[str] = ()
 
 
 def _git_touched_files(cwd: Path, *, scope_excludes: Sequence[str] = ()) -> list[str]:
-    completed = subprocess.run(
-        ["git", "status", "--short", "--untracked-files=all"],
-        cwd=str(cwd),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        completed = subprocess.run(
+            ["git", "status", "--short", "--untracked-files=all"],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return []
     if completed.returncode != 0:
         return []
     touched_files: list[str] = []
