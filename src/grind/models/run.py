@@ -34,3 +34,10 @@ class Run(BaseModel):
     max_iterations: int = Field(default=3, ge=1)
     budget_limit_usd: Decimal | None = None
     total_cost_usd: Decimal = Field(default=Decimal("0"))
+    # V8: parallelism mode
+    parallelism_mode: str | None = None
+    # V9: session worktree isolation state
+    run_worktree_path: str | None = None
+    run_branch: str | None = None
+    run_base_sha: str | None = None
+    run_head_sha: str | None = None

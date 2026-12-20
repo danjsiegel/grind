@@ -12,7 +12,7 @@ import socket
 import sys
 from pathlib import Path
 
-from grind.config import EngineConfig, default_engine_config_path, init_engine_workspace, load_engine_config
+from grind.config import INIT_PRESETS, SUPPORTED_PROVIDERS, EngineConfig, default_engine_config_path, init_engine_workspace, load_engine_config
 from grind.engine.orchestrator import MinimalOrchestrator
 from grind.models import OperatorStatus, Run, RunState, Worker
 from grind.models.retrieval import RetrievalQueueRecord
@@ -321,10 +321,14 @@ _HOLD_TYPE_LABELS: dict[str, str] = {
     "max_iterations": "MAX ITERATIONS REACHED",
     "budget_exceeded": "BUDGET EXCEEDED",
     "diminishing_returns": "DIMINISHING RETURNS",
+    "finding_drift": "RABBIT HOLE",
+    "backend_unavailable": "BACKEND UNAVAILABLE",
     "max_check_act_cycles": "CHECK→ACT CYCLE LIMIT",
     "critical_disagreement": "CRITICAL DISAGREEMENT",
     "lease_conflict": "LEASE CONFLICT",
     "manual": "MANUAL HOLD",
+    "main_diverged": "MAIN DIVERGED",
+    "supervision_blocked": "SUPERVISION BLOCKED",
 }
 
 
@@ -349,6 +353,9 @@ def _hold_direction(hold_type: str | None, context: dict[str, object]) -> str:
     if hold_type == "validation_blocked":
         failed = context.get("failed_commands", [])
         n = len(failed) if isinstance(failed, list) else 1
+        regressions = context.get("regressions") or []
+        if regressions:
+            return f"Validation failed ({n} command{'s' if n != 1 else ''}); {len(regressions)} passed earlier in this run (regression)"
         return f"Validation failed ({n} command{'s' if n != 1 else ''})"
     if hold_type == "risky_command":
         cmd = context.get("command", "unknown")
@@ -363,6 +370,15 @@ def _hold_direction(hold_type: str | None, context: dict[str, object]) -> str:
             f"Iteration {context.get('iteration')}: {n} finding{'s' if n != 1 else ''} "
             "repeated unchanged from prior cycle"
         )
+    if hold_type == "backend_unavailable":
+        return f"{context.get('stage', 'a')} stage could not reach its model: {context.get('error', 'unknown error')}"
+    if hold_type == "finding_drift":
+        root_open = context.get("root_open", [])
+        n = len(root_open) if isinstance(root_open, list) else 0
+        return (
+            f"{context.get('drift_streak')} fix cycles in a row found new problems; "
+            f"{n} original finding{'s' if n != 1 else ''} still open"
+        )
     if hold_type == "max_check_act_cycles":
         cycles = context.get("check_act_cycles", "?")
         cap = context.get("max_check_act_cycles", "?")
@@ -371,6 +387,12 @@ def _hold_direction(hold_type: str | None, context: dict[str, object]) -> str:
         return "Adjudicators split on a critical finding — unanimous verdict required"
     if hold_type == "lease_conflict":
         return f"Run locked by worker {context.get('worker_id', 'unknown')}"
+    if hold_type == "main_diverged":
+        return "Main branch has advanced past this run's base SHA — merge would be stale"
+    if hold_type == "supervision_blocked":
+        hallucinating = context.get("hallucinating_task_ids", [])
+        n = len(hallucinating) if isinstance(hallucinating, list) else 1
+        return f"Supervision detected {n} hallucinating task(s) — hard-fail active"
     return "Run held — manual review required"
 
 
@@ -396,10 +418,18 @@ def _hold_recommendation(hold_type: str | None) -> str:
         return "extend or abort — raise cost limit or terminate the run"
     if hold_type == "diminishing_returns":
         return "reject — same findings persist; diagnose root cause before retrying"
+    if hold_type == "backend_unavailable":
+        return "fix the backend (grind verify-backend), then grind resume to retry the stage"
+    if hold_type == "finding_drift":
+        return "stop — restore the pre-act checkpoint or replan around the root findings"
     if hold_type == "critical_disagreement":
         return "review findings — adjudicators disagree; manual verdict required"
     if hold_type == "lease_conflict":
         return "wait — check for concurrent grind processes on this run"
+    if hold_type == "main_diverged":
+        return "rebase or abort — update run base SHA after manually reconciling main, then resume"
+    if hold_type == "supervision_blocked":
+        return "reject — inspect hallucinating tasks, then replan or abort"
     return "review — inspect hold details before deciding"
 
 
@@ -462,6 +492,29 @@ def _print_hold_brief(
         print(f"  abort:    grind abort {run_id}")
         print(f"  resume:   {_resume_command(run_id=run_id, cwd=cwd, config_path=config_path)} (if safe_paths updated)")
 
+    elif hold_type == "finding_drift":
+        print()
+        root_open = context.get("root_open") or []
+        if root_open:
+            print("Still open from the first check (what you set out to fix):")
+            for item in root_open[:10]:
+                print(f"  {item.get('stable_id')}  {item.get('title')}")
+        steps = context.get("steps") or []
+        if steps:
+            print()
+            print("Trail:")
+            for step in steps:
+                print(
+                    f"  iteration {step.get('iteration')}: {len(step.get('actionable', []))} actionable, "
+                    f"+{len(step.get('new', []))} new, -{len(step.get('closed', []))} closed"
+                )
+        print()
+        print("Decision:")
+        print(f"  rollback: grind restore-checkpoint {run_id}")
+        print(f"  findings: grind findings --run-id {run_id}")
+        print(f"  resume:   {_resume_command(run_id=run_id, cwd=cwd, config_path=config_path)}  (accept the drift and keep going)")
+        print(f"  abort:    grind abort {run_id}")
+
     elif hold_type in ("max_iterations", "budget_exceeded", "diminishing_returns", "max_check_act_cycles"):
         print()
         if hold_type == "max_iterations":
@@ -477,6 +530,41 @@ def _print_hold_brief(
         print("Decision:")
         print(f"  extend:   grind patch-policy {run_id} --max-iterations <N>  (or --budget-limit-usd <X>)")
         print(f"  resume:   {_resume_command(run_id=run_id, cwd=cwd, config_path=config_path)}")
+        print(f"  abort:    grind abort {run_id}")
+        print(f"  findings: grind findings --run-id {run_id}")
+
+    elif hold_type == "main_diverged":
+        print()
+        run_wt_path = context.get("run_worktree_path")
+        run_branch = context.get("run_branch")
+        run_base_sha = context.get("run_base_sha")
+        if run_wt_path:
+            print(f"  Workspace: {run_wt_path} (branch: {run_branch})")
+        if run_base_sha:
+            print(f"  Base SHA at run start: {run_base_sha}")
+        diverging = context.get("diverging_commits", [])
+        if diverging:
+            print(f"  Commits on main since base ({len(diverging)}):")
+            for sha in diverging[:5]:
+                print(f"    {sha}")
+        print()
+        print("Decision:")
+        print(f"  inspect:  {_inspect_command(run_id=run_id, cwd=cwd, config_path=config_path)}")
+        print(f"  resume:   {_resume_command(run_id=run_id, cwd=cwd, config_path=config_path)} (after reconciling main)")
+        print(f"  abort:    grind abort {run_id}")
+
+    elif hold_type == "supervision_blocked":
+        print()
+        task_verdicts = context.get("task_verdicts", {})
+        hallucinating_ids = context.get("hallucinating_task_ids", [])
+        if hallucinating_ids:
+            print(f"  Hallucinating tasks ({len(hallucinating_ids)}):")
+            for tid in hallucinating_ids:
+                verdict = task_verdicts.get(tid, "HALLUCINATED") if isinstance(task_verdicts, dict) else "HALLUCINATED"
+                print(f"    {tid}: {verdict}")
+        print()
+        print("Decision:")
+        print(f"  inspect:  {_inspect_command(run_id=run_id, cwd=cwd, config_path=config_path)}")
         print(f"  abort:    grind abort {run_id}")
         print(f"  findings: grind findings --run-id {run_id}")
 
@@ -974,7 +1062,7 @@ def _self_host_backend_probe(*, cwd: Path, config_path: Path, strict: bool, smok
     config = load_engine_config(config_path)
     reports: dict[str, object] = {}
     overall = VerificationOverallStatus.PASSED.value
-    for role in ("planner", "implementer", "checker", "adjudicator"):
+    for role in config.models.keys():
         request = VerificationRequest(
             backend=config.models[role].provider,
             role=role,
@@ -1358,7 +1446,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--version",
         action="version",
-        version="%(prog)s 0.1.0",
+        version="%(prog)s 0.2.0",
     )
     parser.add_argument(
         "--log-level",
@@ -1377,6 +1465,12 @@ def build_parser() -> argparse.ArgumentParser:
     init = subparsers.add_parser("init")
     init.add_argument("--cwd", type=Path)
     init.add_argument("--force", action="store_true")
+    init.add_argument(
+        "--preset",
+        choices=list(INIT_PRESETS),
+        default="free",
+        help="model layout: free (zero-cost Kilo models), relay (Claude plans, cheap model executes, rival families judge), claude (Claude Code), copilot",
+    )
 
     run = subparsers.add_parser("run")
     run.add_argument("objective", nargs="?")
@@ -1506,12 +1600,12 @@ def build_parser() -> argparse.ArgumentParser:
     verify_backend = subparsers.add_parser("verify-backend")
     verify_backend.add_argument(
         "--backend",
-        choices=["github_cli", "kilo_cli"],
+        choices=list(SUPPORTED_PROVIDERS),
         help="backend to verify; omit to verify all configured backends",
     )
     verify_backend.add_argument(
         "--role",
-        choices=["planner", "implementer", "checker", "adjudicator"],
+        choices=["planner", "implementer", "checker", "adjudicator", "actor", "supervisor"],
     )
     verify_backend.add_argument("--model")
     verify_backend.add_argument("--agent")
@@ -1605,7 +1699,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "init":
         cwd = args.cwd or Path.cwd()
         try:
-            config_path = init_engine_workspace(cwd, force=args.force)
+            config_path = init_engine_workspace(cwd, force=args.force, preset=args.preset)
         except FileExistsError as error:
             print(str(error), file=sys.stderr)
             return 2
@@ -1616,6 +1710,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"state database: {config.state_path(cwd)}")
         print(f"artifacts root: {config.artifacts_root(cwd)}")
         print(f"retention mode: {config.retention.mode}")
+        print(f"model preset: {args.preset}")
+        for warning in config.independence_warnings():
+            print(f"warning: {warning}", file=sys.stderr)
         print(
             f"schema version: {current_schema_version(config.state_path(cwd), db_uri=config.state_db_uri())}"
         )
@@ -1639,6 +1736,9 @@ def main(argv: list[str] | None = None) -> int:
         if not args.objective and not args.objective_file:
             print("an inline objective or --objective-file is required", file=sys.stderr)
             return 2
+
+        for warning in config.independence_warnings():
+            print(f"warning: {warning}", file=sys.stderr)
 
         if args.objective_file:
             objective = args.objective_file.read_text(encoding="utf-8")
@@ -2098,6 +2198,12 @@ def main(argv: list[str] | None = None) -> int:
         else:
             for key, value in payload.items():
                 print(f"{key}: {value}")
+            # Surface session worktree path when active
+            wt_path = payload.get("run_worktree_path")
+            wt_branch = payload.get("run_branch")
+            wt_head = payload.get("run_head_sha")
+            if wt_path:
+                print(f"Workspace: {wt_path} (branch: {wt_branch}, head: {wt_head})")
         return 0
 
     if args.command == "findings":
@@ -2486,7 +2592,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.command != "verify-backend":
         parser.error(f"unsupported command: {args.command}")
 
-    backends: list[str] = [args.backend] if args.backend else ["github_cli", "kilo_cli"]
+    if args.backend:
+        backends: list[str] = [args.backend]
+    else:
+        # Verify what this repo is actually configured to use, not every backend
+        # Grind knows about: an uninstalled, unused CLI is not a failure.
+        verify_cwd = args.cwd or Path.cwd()
+        verify_config = load_engine_config(args.config_path or default_engine_config_path(verify_cwd))
+        backends = sorted({profile.provider for profile in verify_config.models.values()}) or list(SUPPORTED_PROVIDERS)
 
     verifier = DefaultBackendVerifier()
     worst_exit = 0

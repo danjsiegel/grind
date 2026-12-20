@@ -57,8 +57,9 @@ class RunRepository:
               created_at, updated_at, state, requested_objective, normalized_scope,
                             operator_status, current_worker_id, current_hold_type, current_hold_reason,
                             current_hold_context, validation_commands_override, iteration_count,
-                            max_iterations, budget_limit_usd, total_cost_usd
-                                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            max_iterations, budget_limit_usd, total_cost_usd,
+                            parallelism_mode, run_worktree_path, run_branch, run_base_sha, run_head_sha
+                                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             [
                 run.run_id,
@@ -80,6 +81,11 @@ class RunRepository:
                 run.max_iterations,
                 run.budget_limit_usd,
                 run.total_cost_usd,
+                run.parallelism_mode,
+                run.run_worktree_path,
+                run.run_branch,
+                run.run_base_sha,
+                run.run_head_sha,
             ],
         )
         return run
@@ -91,7 +97,8 @@ class RunRepository:
                    created_at, updated_at, state, requested_objective, normalized_scope,
                      operator_status, current_worker_id, current_hold_type, current_hold_reason,
                      current_hold_context, validation_commands_override, iteration_count,
-                     max_iterations, budget_limit_usd, total_cost_usd
+                     max_iterations, budget_limit_usd, total_cost_usd,
+                     parallelism_mode, run_worktree_path, run_branch, run_base_sha, run_head_sha
             FROM runs WHERE run_id = ?
             """,
             [run_id],
@@ -107,7 +114,8 @@ class RunRepository:
                    created_at, updated_at, state, requested_objective, normalized_scope,
                      operator_status, current_worker_id, current_hold_type, current_hold_reason,
                      current_hold_context, validation_commands_override, iteration_count,
-                     max_iterations, budget_limit_usd, total_cost_usd
+                     max_iterations, budget_limit_usd, total_cost_usd,
+                     parallelism_mode, run_worktree_path, run_branch, run_base_sha, run_head_sha
             FROM runs ORDER BY created_at DESC LIMIT ?
             """,
             [limit],
@@ -257,6 +265,45 @@ class RunRepository:
             [delta_cost_usd, updated_at or _utc_now(), run_id],
         )
 
+    def set_session_worktree(
+        self,
+        run_id: str,
+        *,
+        run_worktree_path: str | None,
+        run_branch: str | None,
+        run_base_sha: str | None,
+        run_head_sha: str | None,
+        updated_at: datetime | None = None,
+    ) -> None:
+        self.connection.execute(
+            """
+            UPDATE runs
+            SET run_worktree_path = ?, run_branch = ?, run_base_sha = ?, run_head_sha = ?,
+                updated_at = ?
+            WHERE run_id = ?
+            """,
+            [
+                run_worktree_path,
+                run_branch,
+                run_base_sha,
+                run_head_sha,
+                updated_at or _utc_now(),
+                run_id,
+            ],
+        )
+
+    def set_parallelism_mode(
+        self,
+        run_id: str,
+        *,
+        parallelism_mode: str | None,
+        updated_at: datetime | None = None,
+    ) -> None:
+        self.connection.execute(
+            "UPDATE runs SET parallelism_mode = ?, updated_at = ? WHERE run_id = ?",
+            [parallelism_mode, updated_at or _utc_now(), run_id],
+        )
+
 
 class TaskRepository:
     def __init__(self, connection: duckdb.DuckDBPyConnection):
@@ -267,8 +314,9 @@ class TaskRepository:
             """
             INSERT INTO tasks (
               task_id, run_id, sequence, source_kind, raw_input, normalized_scope,
-              phase_label, acceptance_checks, status, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              phase_label, acceptance_checks, status, created_at, updated_at,
+              scope_paths, worktree_branch
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             [
                 task.task_id,
@@ -282,6 +330,8 @@ class TaskRepository:
                 task.status.value,
                 task.created_at,
                 task.updated_at,
+                _json_encode(task.scope_paths) if task.scope_paths else None,
+                task.worktree_branch,
             ],
         )
         return task
@@ -290,7 +340,8 @@ class TaskRepository:
         rows = self.connection.execute(
             """
             SELECT task_id, run_id, sequence, source_kind, raw_input, normalized_scope,
-                   phase_label, acceptance_checks, status, created_at, updated_at
+                   phase_label, acceptance_checks, status, created_at, updated_at,
+                   scope_paths, worktree_branch
             FROM tasks WHERE run_id = ? ORDER BY sequence ASC
             """,
             [run_id],
@@ -308,6 +359,8 @@ class TaskRepository:
                 status=row[8],
                 created_at=row[9],
                 updated_at=row[10],
+                scope_paths=_json_decode(row[11]) or [] if len(row) > 11 else [],
+                worktree_branch=row[12] if len(row) > 12 else None,
             )
             for row in rows
         ]
@@ -316,6 +369,66 @@ class TaskRepository:
         self.connection.execute(
             "UPDATE tasks SET status = ?, updated_at = ? WHERE task_id = ?",
             [status, updated_at or _utc_now(), task_id],
+        )
+
+    def list_subtasks_by_run(self, run_id: str) -> list[Task]:
+        """Return subtask rows (sequence > 0) for a run, ordered by sequence."""
+        rows = self.connection.execute(
+            """
+            SELECT task_id, run_id, sequence, source_kind, raw_input, normalized_scope,
+                   phase_label, acceptance_checks, status, created_at, updated_at,
+                   scope_paths, worktree_branch
+            FROM tasks WHERE run_id = ? AND sequence > 0 ORDER BY sequence ASC
+            """,
+            [run_id],
+        ).fetchall()
+        return [
+            Task(
+                task_id=row[0],
+                run_id=row[1],
+                sequence=row[2],
+                source_kind=row[3],
+                raw_input=row[4],
+                normalized_scope=_json_decode(row[5]),
+                phase_label=row[6],
+                acceptance_checks=_json_decode(row[7]) or [],
+                status=row[8],
+                created_at=row[9],
+                updated_at=row[10],
+                scope_paths=_json_decode(row[11]) or [] if len(row) > 11 else [],
+                worktree_branch=row[12] if len(row) > 12 else None,
+            )
+            for row in rows
+        ]
+
+    def get_by_phase_label(self, run_id: str, phase_label: str) -> Task | None:
+        """Return the most recent task row for a run+phase_label combination."""
+        row = self.connection.execute(
+            """
+            SELECT task_id, run_id, sequence, source_kind, raw_input, normalized_scope,
+                   phase_label, acceptance_checks, status, created_at, updated_at,
+                   scope_paths, worktree_branch
+            FROM tasks WHERE run_id = ? AND phase_label = ?
+            ORDER BY created_at DESC LIMIT 1
+            """,
+            [run_id, phase_label],
+        ).fetchone()
+        if row is None:
+            return None
+        return Task(
+            task_id=row[0],
+            run_id=row[1],
+            sequence=row[2],
+            source_kind=row[3],
+            raw_input=row[4],
+            normalized_scope=_json_decode(row[5]),
+            phase_label=row[6],
+            acceptance_checks=_json_decode(row[7]) or [],
+            status=row[8],
+            created_at=row[9],
+            updated_at=row[10],
+            scope_paths=_json_decode(row[11]) or [] if len(row) > 11 else [],
+            worktree_branch=row[12] if len(row) > 12 else None,
         )
 
 
@@ -1236,8 +1349,9 @@ class WorkerRepository:
             return existing
         self.connection.execute(
             """
-            INSERT INTO workers (worker_id, hostname, pid, registered_at, last_seen_at)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO workers (worker_id, hostname, pid, registered_at, last_seen_at,
+                                 parent_worker_id, role)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
             [
                 worker.worker_id,
@@ -1245,13 +1359,17 @@ class WorkerRepository:
                 worker.pid,
                 worker.registered_at,
                 worker.last_seen_at,
+                worker.parent_worker_id,
+                worker.role,
             ],
         )
         return worker
 
     def get(self, worker_id: str) -> Worker | None:
         row = self.connection.execute(
-            "SELECT worker_id, hostname, pid, registered_at, last_seen_at FROM workers WHERE worker_id = ?",
+            """SELECT worker_id, hostname, pid, registered_at, last_seen_at,
+                      parent_worker_id, role
+               FROM workers WHERE worker_id = ?""",
             [worker_id],
         ).fetchone()
         if row is None:
@@ -1266,7 +1384,9 @@ class WorkerRepository:
 
     def list_recent(self, limit: int = 25) -> list[Worker]:
         rows = self.connection.execute(
-            "SELECT worker_id, hostname, pid, registered_at, last_seen_at FROM workers ORDER BY registered_at DESC LIMIT ?",
+            """SELECT worker_id, hostname, pid, registered_at, last_seen_at,
+                      parent_worker_id, role
+               FROM workers ORDER BY registered_at DESC LIMIT ?""",
             [limit],
         ).fetchall()
         return [_worker_from_row(row) for row in rows]
@@ -1424,6 +1544,11 @@ def _run_from_row(row: tuple[Any, ...]) -> Run:
         max_iterations=row[16],
         budget_limit_usd=row[17],
         total_cost_usd=row[18] if isinstance(row[18], Decimal) else Decimal(str(row[18])),
+        parallelism_mode=row[19] if len(row) > 19 else None,
+        run_worktree_path=row[20] if len(row) > 20 else None,
+        run_branch=row[21] if len(row) > 21 else None,
+        run_base_sha=row[22] if len(row) > 22 else None,
+        run_head_sha=row[23] if len(row) > 23 else None,
     )
 
 
@@ -1448,6 +1573,8 @@ def _worker_from_row(row: tuple[Any, ...]) -> Worker:
         pid=row[2],
         registered_at=row[3],
         last_seen_at=row[4],
+        parent_worker_id=row[5] if len(row) > 5 else None,
+        role=row[6] if len(row) > 6 else None,
     )
 
 

@@ -42,6 +42,67 @@ def github_cli_probe_pack() -> list[CommandProbe]:
     ]
 
 
+def claude_cli_probe_pack() -> list[CommandProbe]:
+    return [
+        CommandProbe("claude_cli.version", "claude_cli", ProbeKind.AVAILABILITY, True, claude_version_probe),
+        CommandProbe("claude_cli.auth_status", "claude_cli", ProbeKind.AUTH, True, claude_auth_status_probe),
+        CommandProbe("claude_cli.json_smoke", "claude_cli", ProbeKind.SMOKE, True, claude_json_smoke_probe),
+    ]
+
+
+def claude_version_probe(request: VerificationRequest) -> ProbeResult:
+    completed = run_command(request, "claude_cli", "claude_cli.version", ["claude", "--version"])
+    status = ProbeStatus.PASSED if completed.returncode == 0 and completed.stdout.strip() else ProbeStatus.FAILED
+    reason = f"claude {completed.stdout.strip()}" if status == ProbeStatus.PASSED else "claude CLI is not installed or not on PATH"
+    return build_probe_result(request, "claude_cli.version", ProbeKind.AVAILABILITY, status, reason, completed)
+
+
+def claude_auth_status_probe(request: VerificationRequest) -> ProbeResult:
+    completed = run_command(request, "claude_cli", "claude_cli.auth_status", ["claude", "auth", "status"])
+    method = None
+    try:
+        method = json.loads(completed.stdout or "{}").get("authMethod")
+    except (json.JSONDecodeError, AttributeError):
+        method = None
+    status = ProbeStatus.PASSED if completed.returncode == 0 and method not in (None, "none", "") else ProbeStatus.FAILED
+    reason = f"authenticated via {method}" if status == ProbeStatus.PASSED else "claude is not logged in (run `claude` once, or set ANTHROPIC_API_KEY)"
+    return build_probe_result(request, "claude_cli.auth_status", ProbeKind.AUTH, status, reason, completed)
+
+
+def claude_json_smoke_probe(request: VerificationRequest) -> ProbeResult:
+    if not request.model:
+        return ProbeResult(
+            probe_id="claude_cli.json_smoke",
+            backend="claude_cli",
+            kind=ProbeKind.SMOKE,
+            required=True,
+            status=ProbeStatus.ERROR,
+            status_reason="model is required for claude_cli smoke verification",
+        )
+    command = [
+        "claude", "-p", "Reply with exactly OK", "--model", request.model,
+        "--output-format", "json", "--permission-mode", "dontAsk", "--tools", "Read", "--max-turns", "1",
+    ]
+    completed = run_command(request, "claude_cli", "claude_cli.json_smoke", command, timeout_seconds=90)
+    payload: dict = {}
+    try:
+        payload = json.loads(completed.stdout or "{}")
+    except json.JSONDecodeError:
+        payload = {}
+    ok = completed.returncode == 0 and not payload.get("is_error") and "OK" in str(payload.get("result", ""))
+    status = ProbeStatus.PASSED if ok else ProbeStatus.FAILED
+    reason = "model-bound smoke probe returned OK" if ok else "claude smoke probe did not return OK (check is_error in evidence)"
+    return build_probe_result(
+        request,
+        "claude_cli.json_smoke",
+        ProbeKind.SMOKE,
+        status,
+        reason,
+        completed,
+        observed_identity=ResolvedIdentity(provider="claude_cli", model=request.model, agent=request.agent, variant=request.variant),
+    )
+
+
 def kilo_cli_probe_pack() -> list[CommandProbe]:
     return [
         CommandProbe("kilo_cli.auth_list", "kilo_cli", ProbeKind.AUTH, True, kilo_auth_list_probe),
@@ -202,6 +263,12 @@ def kilo_json_smoke_probe(request: VerificationRequest) -> ProbeResult:
     completed = run_command(request, "kilo_cli", "kilo_cli.json_smoke", command, timeout_seconds=60)
     status = ProbeStatus.PASSED if completed.returncode == 0 and "OK" in completed.stdout and "step_finish" in completed.stdout else ProbeStatus.FAILED
     reason = "JSON smoke probe produced expected event stream and OK output" if status == ProbeStatus.PASSED else "JSON smoke probe did not produce the expected event stream"
+    if status != ProbeStatus.PASSED:
+        upstream = _kilo_error_message(completed.stdout)
+        if upstream:
+            reason = f"kilo reported: {upstream}"
+        elif "timed out" in completed.stderr:
+            reason = "JSON smoke probe timed out after 60s (slow or degraded free model?)"
     return build_probe_result(
         request,
         "kilo_cli.json_smoke",
@@ -211,6 +278,21 @@ def kilo_json_smoke_probe(request: VerificationRequest) -> ProbeResult:
         completed,
         observed_identity=ResolvedIdentity(provider="kilo_cli", model=request.model, agent=request.agent, variant=request.variant),
     )
+
+
+def _kilo_error_message(stdout: str) -> str | None:
+    """First upstream error in a kilo --format json event stream (e.g. an expired token)."""
+    for line in stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(event, dict) and event.get("type") == "error":
+            error = event.get("error") or {}
+            data = error.get("data") if isinstance(error, dict) else None
+            message = (data or {}).get("message") if isinstance(data, dict) else None
+            return str(message or error.get("name") or "unknown error")
+    return None
 
 
 def kilo_identity_source_probe(request: VerificationRequest) -> ProbeResult:

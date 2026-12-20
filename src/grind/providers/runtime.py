@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 import json
+import math
 from pathlib import Path
 from time import perf_counter
 import subprocess
@@ -65,6 +66,12 @@ def invoke_text_prompt(
             completed.stderr or completed.stdout or "model invocation failed",
             result=result,
         )
+    if profile.provider == "claude_cli" and provider_metadata.get("is_error"):
+        # Claude Code can exit 0 and still report an API/auth failure in-band.
+        raise ModelInvocationError(
+            str(provider_metadata.get("error_text") or "claude reported is_error=true"),
+            result=result,
+        )
     return result
 
 
@@ -72,6 +79,10 @@ def extract_text_output(stdout: str) -> str:
     stripped = stdout.strip()
     if not stripped:
         return ""
+
+    final_message = _copilot_final_message(stripped)
+    if final_message is not None:
+        return final_message
 
     parsed = _parse_direct_json_maybe(stripped)
     if parsed is None:
@@ -89,6 +100,35 @@ def extract_text_output(stdout: str) -> str:
     return stripped
 
 
+def _copilot_final_message(payload: str) -> str | None:
+    """Final answer from a GitHub Copilot CLI JSONL event stream.
+
+    Copilot >= 1.0 streams session, reasoning, tool and delta events.  Only the
+    last non-empty ``assistant.message`` is the model's answer; everything else
+    (the echoed prompt, tool calls, reasoning) must not leak into the result.
+    Lines that are not JSON are skipped rather than failing the whole parse.
+    """
+    final: str | None = None
+    saw_stream = False
+    for line in payload.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        if event.get("type") == "assistant.message":
+            saw_stream = True
+            data = event.get("data")
+            content = data.get("content") if isinstance(data, dict) else None
+            if isinstance(content, str) and content.strip():
+                final = content
+    return final.strip() if saw_stream and final is not None else None
+
+
 def extract_json_output(stdout: str) -> Any:
     payload = extract_text_output(stdout)
     if not payload:
@@ -96,7 +136,7 @@ def extract_json_output(stdout: str) -> Any:
     try:
         parsed = json.loads(payload)
     except json.JSONDecodeError as error:
-        embedded = _extract_embedded_json_candidate(stdout)
+        embedded = _extract_embedded_json_candidate(payload) or _extract_embedded_json_candidate(stdout)
         if embedded is not None:
             try:
                 parsed = json.loads(embedded)
@@ -118,21 +158,52 @@ def extract_json_output(stdout: str) -> Any:
     return parsed
 
 
-def _build_command(profile: ModelProfileConfig, *, prompt: str) -> list[str]:
-    if profile.provider == "github_cli":
-        return [
-            "gh",
-            "copilot",
-            "--",
-            "--prompt",
-            prompt,
-            "--model",
-            profile.model,
-            "--output-format",
-            "json",
-            "--allow-all-tools",
-        ]
+CLAUDE_READ_ONLY_TOOLS = "Read,Grep,Glob"
 
+
+def _build_command(profile: ModelProfileConfig, *, prompt: str) -> list[str]:
+    builder = _COMMAND_BUILDERS.get(profile.provider)
+    if builder is None:
+        raise ModelInvocationError(f"unsupported provider: {profile.provider}")
+    return builder(profile, prompt)
+
+
+def _build_claude_command(profile: ModelProfileConfig, prompt: str) -> list[str]:
+    """Claude Code headless.  Writers get file edits; judges get read-only tools.
+
+    Grind runs validation commands itself, so no role is granted shell access
+    unless the profile lists it in allowed_tools.
+    """
+    command = ["claude", "-p", prompt, "--model", profile.model, "--output-format", "json"]
+    if (profile.agent or "code") == "code":
+        command.extend(["--permission-mode", "acceptEdits"])
+        if profile.allowed_tools:
+            command.extend(["--allowedTools", ",".join(profile.allowed_tools)])
+    else:
+        command.extend(["--permission-mode", "dontAsk", "--tools", CLAUDE_READ_ONLY_TOOLS])
+    if profile.variant:
+        command.extend(["--effort", profile.variant])
+    if profile.max_turns:
+        command.extend(["--max-turns", str(profile.max_turns)])
+    return command
+
+
+def _build_github_command(profile: ModelProfileConfig, prompt: str) -> list[str]:
+    return [
+        "gh",
+        "copilot",
+        "--",
+        "--prompt",
+        prompt,
+        "--model",
+        profile.model,
+        "--output-format",
+        "json",
+        "--allow-all-tools",
+    ]
+
+
+def _build_kilo_command(profile: ModelProfileConfig, prompt: str) -> list[str]:
     command = [
         "kilo",
         "run",
@@ -150,6 +221,13 @@ def _build_command(profile: ModelProfileConfig, *, prompt: str) -> list[str]:
     return command
 
 
+_COMMAND_BUILDERS = {
+    "github_cli": _build_github_command,
+    "kilo_cli": _build_kilo_command,
+    "claude_cli": _build_claude_command,
+}
+
+
 def _parse_json_maybe(payload: str) -> Any | None:
     try:
         return json.loads(payload)
@@ -165,6 +243,19 @@ def _parse_json_maybe(payload: str) -> Any | None:
             values.append(json.loads(stripped))
         except json.JSONDecodeError:
             return None
+    return values or None
+
+
+def _parse_json_lines_lenient(payload: str) -> list[Any] | None:
+    values: list[Any] = []
+    for line in payload.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith(("{", "[")):
+            continue
+        try:
+            values.append(json.loads(stripped))
+        except json.JSONDecodeError:
+            continue
     return values or None
 
 
@@ -216,6 +307,9 @@ def _extract_text_values(value: Any) -> list[str]:
         return output
     if isinstance(value, dict):
         output: list[str] = []
+        if isinstance(value.get("result"), str) and "session_id" in value:
+            # Claude Code --output-format json: the final answer is `result`.
+            return [value["result"]]
         for key in ("output_text", "text", "content", "message", "plan"):
             if key in value:
                 output.extend(_extract_text_values(value[key]))
@@ -233,16 +327,127 @@ def _extract_provider_metadata(provider: str, stdout: str) -> dict[str, Any]:
 
     parsed = _parse_json_maybe(stripped)
     if parsed is None:
+        # An event stream with a stray non-JSON line (a CLI warning) is still a stream.
+        parsed = _parse_json_lines_lenient(stripped)
+    if parsed is None:
         return {}
 
     if provider == "github_cli":
         return _extract_github_cli_metadata(parsed)
     if provider == "kilo_cli":
         return _extract_kilo_cli_metadata(parsed)
+    if provider == "claude_cli":
+        return _extract_claude_cli_metadata(parsed)
     return _extract_generic_metadata(parsed)
 
 
+def _extract_claude_cli_metadata(parsed: Any) -> dict[str, Any]:
+    if not isinstance(parsed, dict):
+        return _extract_generic_metadata(parsed)
+    usage = parsed.get("usage") if isinstance(parsed.get("usage"), dict) else {}
+    metadata: dict[str, Any] = {
+        "estimated_cost_usd": _coerce_decimal(parsed.get("total_cost_usd")),
+        "input_tokens": _coerce_int(usage.get("input_tokens")),
+        "output_tokens": _coerce_int(usage.get("output_tokens")),
+        "is_error": bool(parsed.get("is_error")),
+        "session_id": parsed.get("session_id"),
+        "subtype": parsed.get("subtype"),
+    }
+    if metadata["is_error"]:
+        metadata["error_text"] = parsed.get("result")
+    model_usage = parsed.get("modelUsage")
+    if isinstance(model_usage, dict) and model_usage:
+        metadata["reported_model"] = ",".join(sorted(model_usage))
+    denials = parsed.get("permission_denials")
+    if denials:
+        metadata["permission_denials"] = denials
+    return metadata
+
+
+def _stream_events(parsed: Any) -> list[dict[str, Any]]:
+    return [event for event in parsed if isinstance(event, dict)] if isinstance(parsed, list) else []
+
+
+def _copilot_stream_metadata(events: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Usage from a Copilot CLI (1.0.129+) JSONL event stream.
+
+    Each assistant.message carries its own outputTokens, so the sum is exact. Input
+    is only reported as the prompt size at the final usage checkpoint: for a
+    multi-turn session that is the last turn's context, a lower bound on the
+    tokens actually sent. premiumRequests is what Copilot bills.
+    """
+    messages = [event for event in events if event.get("type") == "assistant.message"]
+    checkpoints = [event for event in events if event.get("type") == "session.usage_checkpoint"]
+    results = [event for event in events if event.get("type") == "result"]
+    if not (messages or checkpoints or results):
+        return None
+    output_counts = [
+        _coerce_int((event.get("data") or {}).get("outputTokens")) for event in messages
+    ]
+    output_counts = [count for count in output_counts if count is not None]
+    input_tokens: int | None = None
+    for event in checkpoints:
+        for state in (event.get("data") or {}).get("promptCacheBreakState") or []:
+            models = state.get("models") if isinstance(state, dict) else None
+            for usage in (models or {}).values():
+                prompt_tokens = _coerce_int(usage.get("prompt_tokens")) if isinstance(usage, dict) else None
+                if prompt_tokens is not None:
+                    input_tokens = max(input_tokens or 0, prompt_tokens)
+    metadata: dict[str, Any] = {
+        "estimated_cost_usd": None,
+        "input_tokens": input_tokens,
+        "output_tokens": sum(output_counts) if output_counts else None,
+        "assistant_turns": len(messages),
+    }
+    if results:
+        premium = _coerce_decimal(((results[-1].get("usage") or {}).get("premiumRequests")))
+        if premium is not None:
+            metadata["premium_requests"] = premium
+    models = [(event.get("data") or {}).get("model") for event in messages]
+    models = [model for model in models if isinstance(model, str) and model]
+    if models:
+        metadata["reported_model"] = models[-1]
+    return metadata
+
+
+def _kilo_stream_metadata(events: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Usage from a Kilo CLI JSON event stream: one step_finish per model step, each
+    with part.tokens {input, output, reasoning, cache} and part.cost. Reasoning
+    tokens are billed as output, so they count toward output_tokens."""
+    parts = [
+        event.get("part") for event in events
+        if event.get("type") == "step_finish" and isinstance(event.get("part"), dict)
+    ]
+    if not parts:
+        return None
+    input_tokens = output_tokens = reasoning_tokens = 0
+    cost = Decimal("0")
+    saw_tokens = saw_cost = False
+    for part in parts:
+        tokens = part.get("tokens") if isinstance(part.get("tokens"), dict) else {}
+        values = [_coerce_int(tokens.get(key)) for key in ("input", "output", "reasoning")]
+        if any(value is not None for value in values):
+            saw_tokens = True
+        input_tokens += values[0] or 0
+        output_tokens += values[1] or 0
+        reasoning_tokens += values[2] or 0
+        step_cost = _coerce_decimal(part.get("cost"))
+        if step_cost is not None:
+            saw_cost = True
+            cost += step_cost
+    return {
+        "estimated_cost_usd": cost if saw_cost else None,
+        "input_tokens": input_tokens if saw_tokens else None,
+        "output_tokens": output_tokens + reasoning_tokens if saw_tokens else None,
+        "reasoning_tokens": reasoning_tokens if saw_tokens else None,
+        "steps": len(parts),
+    }
+
+
 def _extract_github_cli_metadata(parsed: Any) -> dict[str, Any]:
+    stream_metadata = _copilot_stream_metadata(_stream_events(parsed))
+    if stream_metadata is not None:
+        return stream_metadata
     usage = _find_usage_block(
         parsed,
         candidate_keys={"usage", "token_usage", "billing", "metrics"},
@@ -256,6 +461,12 @@ def _extract_github_cli_metadata(parsed: Any) -> dict[str, Any]:
 
 
 def _extract_kilo_cli_metadata(parsed: Any) -> dict[str, Any]:
+    stream_metadata = _kilo_stream_metadata(_stream_events(parsed))
+    if stream_metadata is not None:
+        model_name = _find_string_value(parsed, candidate_keys={"model", "model_name", "resolved_model", "modelID"})
+        if model_name is not None:
+            stream_metadata["reported_model"] = model_name
+        return stream_metadata
     usage = _find_usage_block(
         parsed,
         candidate_keys={"usage", "token_usage", "cost", "metrics", "summary"},
@@ -381,6 +592,8 @@ def _coerce_int(value: Any) -> int | None:
     if isinstance(value, int):
         return value
     if isinstance(value, float):
+        if not math.isfinite(value):
+            return None
         return int(value)
     if isinstance(value, str):
         try:
