@@ -77,9 +77,46 @@ Storage fields:
 | `retention.keep_artifacts_days` | no | placeholder for future policy-driven retention |
 | `validation.commands` | yes | shell commands run by `grind resume` during the validation slice |
 | `validation.stop_on_failure` | yes | stop after the first failing validation command |
+| `validation.prove_new_tests` | no | default `false`. When `true`, each test function added or changed in the iteration is run on the pre-change baseline snapshot and on the current tree; see [Test proof](#test-proof) |
+| `validation.prove_timeout_seconds` | no | wall-clock budget for both proof runs together (default 120) |
+| `validation.prove_max_tests` | no | most changed tests to run; the rest are listed as `not_checked` (default 20) |
 | `execution.max_iterations` | no | iteration cap per run (default 3) |
 | `execution.max_finding_drift` | no | hold with `finding_drift` after this many consecutive fix cycles that add new findings while root findings stay open (default 2; empty disables) |
 | `execution.max_check_act_cycles` | no | cap on check→act cycles per resume |
+
+### Test proof
+
+A green suite does not show that the iteration's tests test the change: a new
+test that also passes on the old code proves nothing, and a change that deletes
+behaviour with no test looks the same as a proven fix. With
+`validation.prove_new_tests: true` the engine computes this itself while it
+builds the difference surface:
+
+1. It finds test functions (`test_*` functions and methods of `Test*` classes in
+   `test_*.py` / `*_test.py` files) that are new or whose AST changed since the
+   baseline snapshot. Comment and whitespace edits do not count.
+2. It extracts the baseline into a temporary directory, copies the changed test
+   files, `conftest.py` files and other files under `tests/` over it, and runs
+   just those tests there with pytest; then runs them again on the current tree.
+   The interpreter is the target repo's `.venv` if it has one, and the tree under
+   test (and its `src/`) is put first on `PYTHONPATH` so an editable install does
+   not shadow the baseline code.
+3. It records the result on the surface:
+
+| Field | Meaning |
+|---|---|
+| `validation_delta.proof.status` | `completed`, `skipped` (with `reason`: no baseline, no changed tests, no pytest validation command) or `error` |
+| `validation_delta.proof.tests[]` | per test: `node_id`, `fails_on_baseline` (`true` / `false` / `"error"`), `passes_on_current`, `baseline_outcome`, `current_outcome`, `proven` |
+| `validation_delta.proof.not_checked` | changed tests beyond `prove_max_tests` |
+| `risk_delta.unproven_tests` | how many checked tests were not proven (passed on baseline, or could not be run) |
+| `risk_delta.unproven_change` | non-test files changed and no test was proven |
+
+A test whose module cannot import against the baseline (for example it imports
+a function the change adds) but passes on the current tree counts as failing on
+the baseline. The proof is bounded by the time limit and test cap, only supports
+pytest, and never fails the run: runner problems are recorded as `"error"`. The
+checker and adjudicator are told that a test passing on the baseline proves
+nothing about the change.
 
 ---
 
@@ -184,6 +221,7 @@ Current behavior of `grind resume`:
 - runs the configured `validation.commands`
 - persists validation stdout/stderr artifacts and `validations` rows
 - builds a `difference_surface` artifact and a `semantic_audit_report` artifact during `semantic_auditing`
+- when `validation.prove_new_tests` is on, runs new/changed tests against the baseline snapshot and records `validation_delta.proof`
 - invokes real checker and adjudicator stages after validation passes
 - captures a `pre_act` checkpoint and runs a real implementer-backed `acting` stage when adjudicated blockers remain
 - returns to `awaiting_operator` on validation failure or unresolved post-act blockers

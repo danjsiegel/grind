@@ -41,8 +41,8 @@ pile of changes made for their own sake.
 |---|---|---|
 | `observed_delta` | Authoritative touched files, line-level `diff_stats`, bounded unified-diff `hunks` | The judge sees the change itself, not the maker's description of it |
 | `evidence_delta.claims` | Every implementer claim, marked **anchored**, **unanchored** or **contradicted** | "Tests pass" only counts if the cited command ran and passed |
-| `risk_delta` | Unreported changes, reported-but-unchanged files, contradicted claims, **churn** | Scope creep and growth without purpose show up as numbers |
-| `validation_delta` | What ran, what passed, what failed | Validation is a fact, not an opinion |
+| `risk_delta` | Unreported changes, reported-but-unchanged files, contradicted claims, **churn**, `unproven_tests` / `unproven_change` when test proof is on | Scope creep and growth without purpose show up as numbers |
+| `validation_delta` | What ran, what passed, what failed; with `validation.prove_new_tests`, a `proof` of whether each new or changed test **failed on the baseline and passes now** | Validation is a fact, not an opinion, and a test that passes on the old code proves nothing |
 | `findings_delta` | Finding status across iterations | Fixes must close findings, not move them |
 | `policy_delta` | Iteration and budget headroom | The loop knows when to stop |
 
@@ -53,6 +53,14 @@ told to reject findings that fail them, and findings that ask for work the
 objective does not need. The act stage is told
 that growth without a closed finding counts against it. An empty findings list
 is a valid, expected verdict.
+
+"Tests pass" is the weakest fact on the surface: a change can delete behaviour
+that no test covers, or add tests that would have passed before the fix, and
+the suite stays green either way. Set `validation.prove_new_tests: true` and the
+engine runs each new or changed test on the pre-change baseline and on the
+current tree, so the judges see which tests actually prove the change
+(pytest only; bounded by time and test count; see
+[Test proof](docs/reference.md#test-proof)).
 
 ## 2. Different models, not more of the same model
 
