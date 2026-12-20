@@ -21,6 +21,7 @@ from grind.artifacts import LocalArtifactStore
 from grind.config import ModelProfileConfig, default_engine_config_path, load_engine_config
 from grind.engine.checkpoints import capture_workspace_snapshot, restore_workspace_snapshot
 from grind.engine.difference_surface_builder import build_difference_surface, strip_implementer_report
+from grind.engine.test_proof import TestProofOptions
 from grind.engine.evidence_verifier import (
     CandidateFindingForVerification,
     EvidenceVerificationReport,
@@ -513,6 +514,16 @@ class MinimalOrchestrator:
             self.retrieval_service.index_run(run_id=run_id)
         except Exception:
             return
+
+    def _test_proof_options(self, run: Run) -> TestProofOptions | None:
+        if not self.config.validation.prove_new_tests:
+            return None
+        specs, _ = self._validation_specs_for_run(run)
+        return TestProofOptions(
+            timeout_seconds=self.config.validation.prove_timeout_seconds,
+            max_tests=self.config.validation.prove_max_tests,
+            validation_commands=[spec.command for spec in specs],
+        )
 
     def _validation_specs_for_run(self, run: Run) -> tuple[list[ValidationCommandSpec], list[str]]:
         if run.validation_commands_override:
@@ -3263,6 +3274,7 @@ class MinimalOrchestrator:
             scope_excludes=policy_pack.scope_rules.exclude if policy_pack is not None else (),
             finding_trail=self._finding_trail(store=store, run_id=run.run_id, through_iteration=iteration - 1),
             previously_passing_commands=self._previously_passing_commands(store=store, run_id=run.run_id),
+            test_proof=self._test_proof_options(run),
         )
         advisory_findings = [
             SemanticAuditFindingPayload(
@@ -4260,6 +4272,11 @@ class MinimalOrchestrator:
             "- Judge the change against the objective. Do not request refactors, extra abstraction, defensive checks or "
             "style changes the objective does not need; a fix that adds more surface than it removes risk is itself a finding.\n"
             "- A contradicted claim is a defect. An unanchored claim is unproven: file it only if the objective depends on it.\n"
+            "- When validation_delta.proof is present, it is the engine running each new or changed test on the pre-change "
+            "baseline and on the current tree. A test that passes on the baseline (fails_on_baseline: false) proves nothing "
+            "about this change, and passing validation does not either. If risk_delta.unproven_change is true, code changed "
+            "with no test shown to fail before and pass after; when the objective asks for a fix or new behaviour, that is a "
+            "test_coverage finding (surface_ref \"validation_delta.proof\").\n"
             "- An empty findings array is the correct answer when the surface proves the objective. Do not invent findings.\n\n"
             f"Objective: {objective.strip()}\n\n"
             "Difference surface:\n"
@@ -4302,7 +4319,10 @@ class MinimalOrchestrator:
             f"{findings_summary or '- no candidate findings'}\n\n"
             "Decide each finding on evidence, not on how persuasive it sounds. Keep a finding open only when the difference "
             "surface or the evidence verification supports it. Reject findings whose cited file or lines fail verification, "
-            "and findings that ask for changes the objective does not need (speculative hardening, refactors, style).\n\n"
+            "and findings that ask for changes the objective does not need (speculative hardening, refactors, style). "
+            "When validation_delta.proof is present, a test that passes on the baseline proves nothing about this change: "
+            "do not reject a test_coverage finding because validation passed if the proof shows no new or changed test "
+            "failing before and passing after.\n\n"
             "Return exactly this JSON shape:\n"
             '{"summary":"...","dispositions":[{"stable_id":"16hexchars","decision":"open","justification":"..."}]}\n\n'
             f"Allowed decision values: {decisions}.\n"

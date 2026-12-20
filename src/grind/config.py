@@ -108,6 +108,15 @@ class ValidationConfig(BaseModel):
   commands: list[str] = Field(default_factory=lambda: ["uv run pytest tests -q"])
   stop_on_failure: bool = True
   timeout_seconds: int = Field(default=120, ge=1)
+  # Opt-in: run each test function added or changed in the iteration against
+  # the baseline snapshot and the current tree, and record on the difference
+  # surface whether it failed before and passes after (validation_delta.proof,
+  # risk_delta.unproven_tests).  Pytest only; other runners are skipped.
+  prove_new_tests: bool = False
+  # Wall-clock budget for both proof runs together.
+  prove_timeout_seconds: int = Field(default=120, ge=1)
+  # Tests beyond this many are listed as not_checked rather than run.
+  prove_max_tests: int = Field(default=20, ge=1)
 
 
 class ExecutionConfig(BaseModel):
@@ -384,6 +393,9 @@ def render_default_engine_config(preset: str = "free") -> str:
           commands:
             - uv run pytest tests -q
           stop_on_failure: true
+          # Run new/changed tests on the pre-change baseline too, and record
+          # whether each one failed before and passes now (pytest only).
+          prove_new_tests: false
 
         execution:
           max_iterations: 3
