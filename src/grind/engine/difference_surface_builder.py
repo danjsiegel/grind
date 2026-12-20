@@ -11,6 +11,7 @@ from pathlib import Path
 import subprocess
 
 from grind.engine.checkpoints import EXCLUDED_PATHS
+from grind.engine.test_proof import TestProofOptions, is_test_file, is_test_support_file, prove_tests
 from grind.models import DifferenceSurface, Finding, FindingStatus, Run, Task
 from grind.validation import ValidationExecutionResult
 
@@ -99,6 +100,7 @@ def build_difference_surface(
     scope_excludes: Sequence[str] = (),
     finding_trail: dict[str, object] | None = None,
     previously_passing_commands: Sequence[str] = (),
+    test_proof: TestProofOptions | None = None,
 ) -> DifferenceSurfaceBuildResult:
     reported_touched_files = [str(path) for path in observed_delta.get("reported_touched_files", [])]
     current_snapshot = _snapshot_workspace(cwd, scope_excludes=scope_excludes)
@@ -144,6 +146,18 @@ def build_difference_surface(
     regressions = sorted(
         result.command for result in validation_results if result.returncode != 0 and result.command in passed_before
     )
+    proof: dict[str, object] | None = None
+    if test_proof is not None:
+        test_paths = {path for path in modified_files if is_test_file(path)}
+        proof = prove_tests(
+            cwd=cwd,
+            baseline_snapshot_path=baseline_snapshot_path,
+            added_files=added_files,
+            modified_files=modified_files,
+            baseline_texts=_tarball_texts(baseline_snapshot_path, test_paths) if baseline_snapshot_path else {},
+            read_current=lambda path: _read_text(cwd / path),
+            options=test_proof,
+        )
     churn_added = sum(stat["added"] for stat in diff_stats.values())
     churn_removed = sum(stat["removed"] for stat in diff_stats.values())
 
@@ -171,6 +185,8 @@ def build_difference_surface(
         capability_parts.append("git")
     if diff_stats:
         capability_parts.append("content_diff")
+    if proof is not None and proof.get("status") == "completed":
+        capability_parts.append("test_proof")
     capability_level = "+".join(capability_parts)
     unsupported_checks = ["symbol_graph", "dependency_graph", "invariant_enforcement"]
 
@@ -225,6 +241,17 @@ def build_difference_surface(
                 "lines_added": churn_added,
                 "lines_removed": churn_removed,
             },
+            **(
+                {
+                    "unproven_tests": proof["unproven_count"],
+                    # Non-test code changed and no new/changed test was shown to
+                    # fail before and pass after: green validation is all there is.
+                    "unproven_change": proof["proven_count"] == 0
+                    and any(not is_test_support_file(path) for path in authoritative_touched_files),
+                }
+                if proof is not None
+                else {}
+            ),
         },
         findings_delta={
             "open_findings": [finding.stable_id for finding in open_findings if finding.status == FindingStatus.OPEN],
@@ -239,6 +266,7 @@ def build_difference_surface(
                 for hint in observed_delta.get("validation_hints", [])
                 if isinstance(hint, dict) and hint.get("command")
             ],
+            **({"proof": proof} if proof is not None else {}),
         },
         semantic_audit_delta={
             "capability_level": capability_level,
