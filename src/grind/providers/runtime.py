@@ -246,6 +246,19 @@ def _parse_json_maybe(payload: str) -> Any | None:
     return values or None
 
 
+def _parse_json_lines_lenient(payload: str) -> list[Any] | None:
+    values: list[Any] = []
+    for line in payload.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith(("{", "[")):
+            continue
+        try:
+            values.append(json.loads(stripped))
+        except json.JSONDecodeError:
+            continue
+    return values or None
+
+
 def _parse_direct_json_maybe(payload: str) -> Any | None:
     try:
         return json.loads(payload)
@@ -314,6 +327,9 @@ def _extract_provider_metadata(provider: str, stdout: str) -> dict[str, Any]:
 
     parsed = _parse_json_maybe(stripped)
     if parsed is None:
+        # An event stream with a stray non-JSON line (a CLI warning) is still a stream.
+        parsed = _parse_json_lines_lenient(stripped)
+    if parsed is None:
         return {}
 
     if provider == "github_cli":
@@ -348,7 +364,90 @@ def _extract_claude_cli_metadata(parsed: Any) -> dict[str, Any]:
     return metadata
 
 
+def _stream_events(parsed: Any) -> list[dict[str, Any]]:
+    return [event for event in parsed if isinstance(event, dict)] if isinstance(parsed, list) else []
+
+
+def _copilot_stream_metadata(events: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Usage from a Copilot CLI (1.0.129+) JSONL event stream.
+
+    Each assistant.message carries its own outputTokens, so the sum is exact. Input
+    is only reported as the prompt size at the final usage checkpoint: for a
+    multi-turn session that is the last turn's context, a lower bound on the
+    tokens actually sent. premiumRequests is what Copilot bills.
+    """
+    messages = [event for event in events if event.get("type") == "assistant.message"]
+    checkpoints = [event for event in events if event.get("type") == "session.usage_checkpoint"]
+    results = [event for event in events if event.get("type") == "result"]
+    if not (messages or checkpoints or results):
+        return None
+    output_counts = [
+        _coerce_int((event.get("data") or {}).get("outputTokens")) for event in messages
+    ]
+    output_counts = [count for count in output_counts if count is not None]
+    input_tokens: int | None = None
+    for event in checkpoints:
+        for state in (event.get("data") or {}).get("promptCacheBreakState") or []:
+            models = state.get("models") if isinstance(state, dict) else None
+            for usage in (models or {}).values():
+                prompt_tokens = _coerce_int(usage.get("prompt_tokens")) if isinstance(usage, dict) else None
+                if prompt_tokens is not None:
+                    input_tokens = max(input_tokens or 0, prompt_tokens)
+    metadata: dict[str, Any] = {
+        "estimated_cost_usd": None,
+        "input_tokens": input_tokens,
+        "output_tokens": sum(output_counts) if output_counts else None,
+        "assistant_turns": len(messages),
+    }
+    if results:
+        premium = _coerce_decimal(((results[-1].get("usage") or {}).get("premiumRequests")))
+        if premium is not None:
+            metadata["premium_requests"] = premium
+    models = [(event.get("data") or {}).get("model") for event in messages]
+    models = [model for model in models if isinstance(model, str) and model]
+    if models:
+        metadata["reported_model"] = models[-1]
+    return metadata
+
+
+def _kilo_stream_metadata(events: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Usage from a Kilo CLI JSON event stream: one step_finish per model step, each
+    with part.tokens {input, output, reasoning, cache} and part.cost. Reasoning
+    tokens are billed as output, so they count toward output_tokens."""
+    parts = [
+        event.get("part") for event in events
+        if event.get("type") == "step_finish" and isinstance(event.get("part"), dict)
+    ]
+    if not parts:
+        return None
+    input_tokens = output_tokens = reasoning_tokens = 0
+    cost = Decimal("0")
+    saw_tokens = saw_cost = False
+    for part in parts:
+        tokens = part.get("tokens") if isinstance(part.get("tokens"), dict) else {}
+        values = [_coerce_int(tokens.get(key)) for key in ("input", "output", "reasoning")]
+        if any(value is not None for value in values):
+            saw_tokens = True
+        input_tokens += values[0] or 0
+        output_tokens += values[1] or 0
+        reasoning_tokens += values[2] or 0
+        step_cost = _coerce_decimal(part.get("cost"))
+        if step_cost is not None:
+            saw_cost = True
+            cost += step_cost
+    return {
+        "estimated_cost_usd": cost if saw_cost else None,
+        "input_tokens": input_tokens if saw_tokens else None,
+        "output_tokens": output_tokens + reasoning_tokens if saw_tokens else None,
+        "reasoning_tokens": reasoning_tokens if saw_tokens else None,
+        "steps": len(parts),
+    }
+
+
 def _extract_github_cli_metadata(parsed: Any) -> dict[str, Any]:
+    stream_metadata = _copilot_stream_metadata(_stream_events(parsed))
+    if stream_metadata is not None:
+        return stream_metadata
     usage = _find_usage_block(
         parsed,
         candidate_keys={"usage", "token_usage", "billing", "metrics"},
@@ -362,6 +461,12 @@ def _extract_github_cli_metadata(parsed: Any) -> dict[str, Any]:
 
 
 def _extract_kilo_cli_metadata(parsed: Any) -> dict[str, Any]:
+    stream_metadata = _kilo_stream_metadata(_stream_events(parsed))
+    if stream_metadata is not None:
+        model_name = _find_string_value(parsed, candidate_keys={"model", "model_name", "resolved_model", "modelID"})
+        if model_name is not None:
+            stream_metadata["reported_model"] = model_name
+        return stream_metadata
     usage = _find_usage_block(
         parsed,
         candidate_keys={"usage", "token_usage", "cost", "metrics", "summary"},
