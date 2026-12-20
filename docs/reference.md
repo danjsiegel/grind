@@ -221,6 +221,16 @@ grind findings --cwd /path/to/target-repo --json
 
 ---
 
+## Token and cost accounting
+
+Grind reads usage from each backend's own output and stores it per model call (`grind report` totals it by role and model).
+
+| Backend | Input tokens | Output tokens | Cost |
+|---|---|---|---|
+| `claude_cli` | `usage.input_tokens` | `usage.output_tokens` | `total_cost_usd` |
+| `github_cli` | prompt size at the final usage checkpoint: for a multi-turn session, the last turn's context, so a lower bound | sum of `outputTokens` over every assistant message | none in dollars; `premium_requests` is stored in the call's metadata |
+| `kilo_cli` | sum of `part.tokens.input` over every `step_finish` | sum of `output` + `reasoning` over every `step_finish` (`reasoning_tokens` stored separately) | sum of `part.cost` (0 on free models) |
+
 ## Persistence layout
 
 The local canonical ledger is DuckDB.

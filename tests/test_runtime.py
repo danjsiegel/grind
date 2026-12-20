@@ -130,3 +130,55 @@ def test_coerce_int_returns_none_for_inf_and_nan(monkeypatch) -> None:
     assert "not the answer" not in text
     assert text.startswith("Both bugs confirmed.")
     assert "Bug 1" in extract_json_output(stdout)["plan"]
+
+
+_FIXTURES = Path(__file__).parent / "fixtures"
+
+
+def test_copilot_stream_usage_comes_from_real_event_fields(monkeypatch, tmp_path: Path) -> None:
+    """Copilot 1.0.129 reports output per assistant.message (outputTokens), prompt size at
+    the usage checkpoint, and premiumRequests on the result. Two turns must add up."""
+    events = (_FIXTURES / "copilot_1_0_129_usage.jsonl").read_text(encoding="utf-8").splitlines()
+    second_turn = json.loads(next(line for line in events if '"assistant.message"' in line))
+    second_turn["data"]["outputTokens"] = 100
+    stdout = "\n".join([*events[:2], json.dumps(second_turn), *events[2:]])
+    monkeypatch.setattr(
+        "grind.providers.runtime.subprocess.run",
+        lambda *args, **kwargs: _CompletedProcess(stdout=stdout),
+    )
+
+    result = invoke_text_prompt(
+        ModelProfileConfig(provider="github_cli", model="claude-haiku-4.5"), prompt="test", cwd=tmp_path
+    )
+
+    assert result.output_tokens == 66 + 100
+    assert result.input_tokens == 15868
+    assert result.provider_metadata["premium_requests"] == Decimal("0.33")
+    assert result.provider_metadata["assistant_turns"] == 2
+    assert result.provider_metadata["reported_model"] == "claude-haiku-4.5"
+
+
+def test_kilo_stream_usage_sums_every_step_finish(monkeypatch, tmp_path: Path) -> None:
+    """Kilo reports part.tokens {input, output, reasoning} and part.cost per step_finish;
+    a multi-step run must sum them, with reasoning billed as output."""
+    events = (_FIXTURES / "kilo_step_stream.jsonl").read_text(encoding="utf-8").splitlines()
+    step = json.loads(next(line for line in events if '"step_finish"' in line))
+    step["part"]["tokens"] = {"total": 1100, "input": 1000, "output": 60, "reasoning": 40, "cache": {"read": 0, "write": 0}}
+    step["part"]["cost"] = 0.25
+    stdout = "\n".join([*events, json.dumps(step)])
+    monkeypatch.setattr(
+        "grind.providers.runtime.subprocess.run",
+        lambda *args, **kwargs: _CompletedProcess(stdout=stdout),
+    )
+
+    result = invoke_text_prompt(
+        ModelProfileConfig(provider="kilo_cli", model="kilo/nvidia/nemotron-3.5-lightning:free", agent="code"),
+        prompt="test",
+        cwd=tmp_path,
+    )
+
+    assert result.input_tokens == 17716 + 1000
+    assert result.output_tokens == (3 + 36) + (60 + 40)
+    assert result.provider_metadata["reasoning_tokens"] == 36 + 40
+    assert result.provider_metadata["steps"] == 2
+    assert result.estimated_cost_usd == Decimal("0.25")
