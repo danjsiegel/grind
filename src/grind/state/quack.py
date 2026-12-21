@@ -178,6 +178,7 @@ def ensure_local_quack_server(
             "--runtime-dir",
             str(runtime_dir),
         ],
+        stdin=subprocess.DEVNULL,
         stdout=log_path.open("a", encoding="utf-8"),
         stderr=subprocess.STDOUT,
         text=True,

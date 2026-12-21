@@ -160,9 +160,11 @@ def prove_tests(
 ) -> dict[str, object]:
     """Run new/changed tests on the baseline and the current tree.  Never raises."""
     try:
+        # The baseline run starts in a temp dir, so a relative cwd (`grind run --cwd .`)
+        # would point the repo's .venv python somewhere that does not exist.
         return _prove_tests(
-            cwd=cwd,
-            baseline_snapshot_path=baseline_snapshot_path,
+            cwd=Path(cwd).resolve(),
+            baseline_snapshot_path=Path(baseline_snapshot_path).resolve() if baseline_snapshot_path else None,
             added_files=added_files,
             modified_files=modified_files,
             baseline_texts=baseline_texts,
@@ -358,6 +360,7 @@ def _run_pytest(
     try:
         completed = subprocess.run(
             command,
+            stdin=subprocess.DEVNULL,
             cwd=str(root),
             env=env,
             capture_output=True,

@@ -194,6 +194,27 @@ Current behavior of `grind run`:
 - records `created -> planning -> plan_review -> awaiting_operator` transitions
 - leaves the run in `awaiting_operator` with `operator_status = hold`
 
+#### Background runs
+
+`grind run ... --background` and `grind resume <run_id> --background` start a detached worker
+(`python -m grind`, its own session, stdin closed) and return at once:
+
+```json
+{"run_id": "run_...", "background": true, "pid": 12345,
+ "log": ".../.grind/state/logs/<run_id>.log", "pid_file": ".../.grind/state/logs/<run_id>.pid"}
+```
+
+The worker keeps running if the caller exits. It starts in the caller's working directory, so
+relative `--cwd`, `--config` and `--objective-file` paths mean what they meant to the caller.
+Poll it with `grind status --run-id <run_id> --json` (below). `resume --background` appends to
+the same log.
+
+#### Errors under `--json`
+
+Every command run with `--json` reports errors as JSON on stdout as well as text on stderr,
+with exit code 2: `{"error": "...", "command": "status"}`. Unexpected exceptions add
+`"unexpected": true` (the traceback stays on stderr).
+
 ### `grind resume`
 
 Resume a held run after operator review.
@@ -246,6 +267,21 @@ grind status --cwd /path/to/target-repo
 grind status --cwd /path/to/target-repo --run-id <run_id>
 grind status --cwd /path/to/target-repo --json
 ```
+
+`status` and `hold-reason` report whether a worker is driving the run:
+
+| Field | Meaning |
+|---|---|
+| `worker_state` | `running` (a live worker holds the run), `idle` (held or finished: nothing should be running), `stalled` (mid-stage with no live worker: it crashed or was killed) |
+| `worker_alive`, `worker_pid`, `last_heartbeat_at` | the lease holder's liveness; a worker is dead after 30 s without a heartbeat, or at once if its process is gone on this machine |
+
+With a plain DuckDB ledger the running worker holds the file lock for the whole stage, and a
+just-started run has no ledger row yet. In those cases both commands answer from the worker's
+pid file instead (`"source": "pid_file"`, `state: null`): `worker_alive` is still accurate, and a
+dead worker comes with `log_tail`. A Quack `state.db_uri` gives full status while a run is live.
+
+A `stalled` run that died in `doing` or `validating` is recovered by `grind resume`; one that
+died in a later stage must be aborted and started again.
 
 ### `grind findings`
 

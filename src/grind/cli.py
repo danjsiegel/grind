@@ -612,36 +612,66 @@ def _background_log_path(cwd: Path, run_id: str) -> Path:
     return cwd / ".grind" / "state" / "logs" / f"{run_id}.log"
 
 
-def _spawn_background_run(
+def _background_pid_path(cwd: Path, run_id: str) -> Path:
+    return cwd / ".grind" / "state" / "logs" / f"{run_id}.pid"
+
+
+def _spawn_background(
     *,
-    argv: list[str],
+    argv: list[str] | None,
     cwd: Path,
     run_id: str,
-    log_path: Path,
-) -> int:
-    """Spawn the grind command as a detached background process.
+    append_log: bool,
+    preset_run_id: bool,
+) -> dict[str, object]:
+    """Start this grind command again as a detached worker and return at once.
 
-    Returns the child PID.
+    The worker is ``python -m grind`` (not ``sys.argv[0]``, which is some other
+    program when grind is driven from a host process). It starts in the caller's
+    own working directory, so every relative path in argv (--cwd, --config,
+    --objective-file) means what it meant to the caller. stdin is /dev/null so a
+    host's pipe (an MCP client's JSON-RPC stream) never reaches model CLIs.
+    The worker is in its own session: it outlives the caller.
     """
     import subprocess
 
+    child_argv = [sys.executable, "-m", "grind", *[a for a in (argv if argv is not None else sys.argv[1:]) if a != "--background"]]
+    log_path = _background_log_path(cwd, run_id)
+    pid_path = _background_pid_path(cwd, run_id)
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    log_file = open(log_path, "w", encoding="utf-8")  # noqa: WPS515 — stays open in child
-    try:
-        proc = subprocess.Popen(
-            argv,
-            cwd=cwd,
-            stdout=log_file,
-            stderr=log_file,
-            start_new_session=True,
-            env={**os.environ, "GRIND_BACKGROUND": "1"},
-        )
-    except OSError as exc:
-        log_file.close()
-        raise RuntimeError(f"failed to spawn background process: {exc}") from exc
-    # The log file is owned by the child from here; close our handle.
-    log_file.close()
-    return proc.pid
+    env = {**os.environ, "GRIND_BACKGROUND": "1"}
+    if preset_run_id:
+        env["GRIND_PRESET_RUN_ID"] = run_id
+    with open(log_path, "a" if append_log else "w", encoding="utf-8") as log_file:
+        try:
+            process = subprocess.Popen(
+                child_argv,
+                stdin=subprocess.DEVNULL,
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+                env=env,
+            )
+        except OSError as exc:
+            raise RuntimeError(f"failed to start background worker: {exc}") from exc
+    pid_path.write_text(
+        json.dumps({"pid": process.pid, "run_id": run_id, "argv": child_argv}) + "\n",
+        encoding="utf-8",
+    )
+    return {"run_id": run_id, "background": True, "pid": process.pid, "log": str(log_path), "pid_file": str(pid_path)}
+
+
+def _print_background_started(*, kind: str, started: dict[str, object], as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(started, indent=2))
+        return
+    run_id = started["run_id"]
+    print(f"background {kind} started")
+    print(f"run_id:  {run_id}")
+    print(f"pid:     {started['pid']}")
+    print(f"log:     {started['log']}")
+    print(f"status:  grind status --run-id {run_id}")
+    print(f"follow:  tail -f {started['log']}")
 
 
 def _terminal_run_ids_to_prune(*, database_path: Path, db_uri: str | None, keep_last: int) -> list[str]:
@@ -1686,7 +1716,85 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _pid_file_status(cwd: Path, run_id: str | None, reason: str) -> dict[str, object] | None:
+    """Status from a background worker's pid file, when the ledger cannot answer.
+
+    With a plain DuckDB ledger the running worker holds the file lock for the
+    whole stage, and a just-started run has no ledger row yet. The pid file still
+    says whether that worker process is alive; if it died, the log tail says why.
+    """
+    if not run_id:
+        return None
+    pid_path = _background_pid_path(cwd, run_id)
+    try:
+        pid = int(json.loads(pid_path.read_text(encoding="utf-8"))["pid"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    try:
+        os.kill(pid, 0)
+        alive = True
+    except ProcessLookupError:
+        alive = False
+    except PermissionError:
+        alive = True
+    payload: dict[str, object] = {
+        "run_id": run_id,
+        "state": None,
+        "worker_alive": alive,
+        "worker_state": "running" if alive else "stalled",
+        "worker_pid": pid,
+        "source": "pid_file",
+        "detail": reason,
+    }
+    if alive:
+        payload["note"] = "the ledger is busy or not written yet; a Quack state.db_uri gives full live status"
+    else:
+        log_path = _background_log_path(cwd, run_id)
+        if log_path.exists():
+            payload["log_tail"] = log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-20:]
+    return payload
+
+
+def _print_payload(args: argparse.Namespace, payload: dict[str, object]) -> int:
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        for key, value in payload.items():
+            print(f"{key}: {value}")
+    return 0
+
+
+def _fail(args: argparse.Namespace, message: object, **extra: object) -> int:
+    """Report a command error and return exit code 2.
+
+    Humans get the message on stderr. With --json, stdout also gets a parseable
+    {"error": ..., "command": ...} so machine clients (skills, an MCP server) never
+    have to scrape stderr.
+    """
+    text = str(message)
+    print(text, file=sys.stderr)
+    if getattr(args, "json", False):
+        print(json.dumps({"error": text, "command": getattr(args, "command", None), **extra}, indent=2))
+    return 2
+
+
 def main(argv: list[str] | None = None) -> int:
+    wants_json = "--json" in (argv if argv is not None else sys.argv[1:])
+    try:
+        return _run_command(argv)
+    except SystemExit:
+        raise
+    except Exception as error:  # noqa: BLE001 - last-resort report for machine clients
+        if not wants_json:
+            raise
+        import traceback
+
+        traceback.print_exc(file=sys.stderr)
+        print(json.dumps({"error": f"{type(error).__name__}: {error}", "unexpected": True}, indent=2))
+        return 2
+
+
+def _run_command(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
@@ -1701,8 +1809,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             config_path = init_engine_workspace(cwd, force=args.force, preset=args.preset)
         except FileExistsError as error:
-            print(str(error), file=sys.stderr)
-            return 2
+            return _fail(args, str(error))
 
         config = load_engine_config(config_path)
         bootstrap_state_store(config.state_path(cwd), db_uri=config.state_db_uri())
@@ -1719,23 +1826,34 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command in {"run", "resume", "approve", "reject", "abort", "hold-reason", "patch-policy", "restore-checkpoint", "status", "findings", "inspect", "report", "retrieval-index", "retrieval-search", "prune", "logs", "debrief"}:
-        cwd = args.cwd or Path.cwd()
+        # Absolute from here on: stages that run in temp dirs or worktrees (test
+        # proof, isolated runs) must not resolve a relative --cwd against themselves.
+        cwd = (args.cwd or Path.cwd()).resolve()
         config_path = args.config_path or default_engine_config_path(cwd)
         config = load_engine_config(config_path)
-        orchestrator = MinimalOrchestrator(
-            cwd=cwd,
-            config_path=config_path,
-            policy_pack_path=getattr(args, "policy_pack_path", None),
-        )
+        try:
+            orchestrator = MinimalOrchestrator(
+                cwd=cwd,
+                config_path=config_path,
+                policy_pack_path=getattr(args, "policy_pack_path", None),
+            )
+        except Exception as error:
+            # A background worker holding the ledger lock must not make polling fail.
+            fallback = (
+                _pid_file_status(cwd, getattr(args, "run_id", None), f"ledger unavailable: {error}")
+                if args.command in {"status", "hold-reason"}
+                else None
+            )
+            if fallback is None:
+                raise
+            return _print_payload(args, fallback)
         retrieval_service = LanceDBRetrievalService(cwd=cwd, config=config)
 
     if args.command == "run":
         if args.objective and args.objective_file:
-            print("provide either an inline objective or --objective-file, not both", file=sys.stderr)
-            return 2
+            return _fail(args, "provide either an inline objective or --objective-file, not both")
         if not args.objective and not args.objective_file:
-            print("an inline objective or --objective-file is required", file=sys.stderr)
-            return 2
+            return _fail(args, "an inline objective or --objective-file is required")
 
         for warning in config.independence_warnings():
             print(f"warning: {warning}", file=sys.stderr)
@@ -1747,33 +1865,14 @@ def main(argv: list[str] | None = None) -> int:
             objective = args.objective
             source_kind = TaskSourceKind.INLINE
 
-        # --background: pre-generate run_id, spawn detached subprocess, return immediately.
+        # --background: pre-generate run_id, start a detached worker, return immediately.
         if getattr(args, "background", False):
             from grind.engine.orchestrator import generate_run_id
-            run_id = generate_run_id()
-            log_path = _background_log_path(cwd, run_id)
-            # Re-assemble argv without --background, passing the pre-generated ID via env.
-            child_argv = [sys.argv[0]] + [a for a in (argv or sys.argv[1:]) if a != "--background"]
-            env_override = {**os.environ, "GRIND_PRESET_RUN_ID": run_id}
-            import subprocess
-            log_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(log_path, "w", encoding="utf-8") as log_file:
-                subprocess.Popen(
-                    child_argv,
-                    cwd=cwd,
-                    stdout=log_file,
-                    stderr=log_file,
-                    start_new_session=True,
-                    env=env_override,
-                )
-            if args.json:
-                print(json.dumps({"run_id": run_id, "background": True, "log": str(log_path)}, indent=2))
-            else:
-                print(f"background run started")
-                print(f"run_id:  {run_id}")
-                print(f"log:     {log_path}")
-                print(f"status:  grind status --run-id {run_id}")
-                print(f"follow:  tail -f {log_path}")
+
+            started = _spawn_background(
+                argv=argv, cwd=cwd, run_id=generate_run_id(), append_log=False, preset_run_id=True
+            )
+            _print_background_started(kind="run", started=started, as_json=args.json)
             return 0
 
         preset_run_id = os.environ.get("GRIND_PRESET_RUN_ID") or None
@@ -1826,26 +1925,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "resume":
         if getattr(args, "background", False):
-            log_path = _background_log_path(cwd, args.run_id)
-            child_argv = [sys.argv[0]] + [a for a in (argv or sys.argv[1:]) if a != "--background"]
-            import subprocess
-            log_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(log_path, "a", encoding="utf-8") as log_file:
-                subprocess.Popen(
-                    child_argv,
-                    cwd=cwd,
-                    stdout=log_file,
-                    stderr=log_file,
-                    start_new_session=True,
-                )
-            if args.json:
-                print(json.dumps({"run_id": args.run_id, "background": True, "log": str(log_path)}, indent=2))
-            else:
-                print(f"background resume started")
-                print(f"run_id:  {args.run_id}")
-                print(f"log:     {log_path}")
-                print(f"status:  grind status --run-id {args.run_id}")
-                print(f"follow:  tail -f {log_path}")
+            started = _spawn_background(
+                argv=argv, cwd=cwd, run_id=args.run_id, append_log=True, preset_run_id=False
+            )
+            _print_background_started(kind="resume", started=started, as_json=args.json)
             return 0
 
         try:
@@ -1865,11 +1948,9 @@ def main(argv: list[str] | None = None) -> int:
                     "aborted": "grind run \"...\"  (start fresh)",
                 }
                 hint = terminal_hint.get(state, "grind status --run-id " + args.run_id)
-                print(f"run is already {state.upper()} — nothing to resume.", file=sys.stderr)
                 print(f"Next: {hint}", file=sys.stderr)
-            else:
-                print(msg, file=sys.stderr)
-            return 2
+                return _fail(args, f"run is already {state.upper()} — nothing to resume.", state=state, next=hint)
+            return _fail(args, msg)
 
         payload = {
             "run_id": outcome.run_id,
@@ -1925,11 +2006,9 @@ def main(argv: list[str] | None = None) -> int:
         if prune_all:
             keep_last = 0
         elif keep_last is None:
-            print("specify --keep-last N or --all", file=sys.stderr)
-            return 2
+            return _fail(args, "specify --keep-last N or --all")
         elif keep_last < 0:
-            print("--keep-last must be >= 0", file=sys.stderr)
-            return 2
+            return _fail(args, "--keep-last must be >= 0")
 
         run_ids = _terminal_run_ids_to_prune(
             database_path=config.state_path(cwd),
@@ -2003,8 +2082,7 @@ def main(argv: list[str] | None = None) -> int:
                 budget_limit_usd=args.budget_limit_usd,
             )
         except ValueError as error:
-            print(str(error), file=sys.stderr)
-            return 2
+            return _fail(args, str(error))
 
         auto_prune = _auto_prune_if_configured(cwd=cwd, config=config, retrieval_service=retrieval_service)
         if auto_prune is not None:
@@ -2020,8 +2098,7 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 resume_outcome = orchestrator.resume(run_id=args.run_id)
             except ValueError as error:
-                print(str(error), file=sys.stderr)
-                return 2
+                return _fail(args, str(error))
             if args.json:
                 resume_payload = {
                     "run_id": resume_outcome.run_id,
@@ -2051,8 +2128,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             payload = orchestrator.reject(run_id=args.run_id, note=args.reason)
         except ValueError as error:
-            print(str(error), file=sys.stderr)
-            return 2
+            return _fail(args, str(error))
 
         auto_prune = _auto_prune_if_configured(cwd=cwd, config=config, retrieval_service=retrieval_service)
         if auto_prune is not None:
@@ -2069,8 +2145,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             payload = orchestrator.abort(run_id=args.run_id, note=args.reason)
         except ValueError as error:
-            print(str(error), file=sys.stderr)
-            return 2
+            return _fail(args, str(error))
 
         auto_prune = _auto_prune_if_configured(cwd=cwd, config=config, retrieval_service=retrieval_service)
         if auto_prune is not None:
@@ -2086,9 +2161,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "hold-reason":
         try:
             payload = orchestrator.hold_reason(run_id=args.run_id)
-        except ValueError as error:
-            print(str(error), file=sys.stderr)
-            return 2
+        except Exception as error:
+            fallback = _pid_file_status(cwd, args.run_id, f"ledger unavailable: {error}")
+            if fallback is not None:
+                return _print_payload(args, fallback)
+            if isinstance(error, ValueError):
+                return _fail(args, str(error))
+            raise
 
         # Terminal states have no hold — print a completion summary instead.
         terminal_states = {"completed", "failed", "aborted"}
@@ -2151,8 +2230,7 @@ def main(argv: list[str] | None = None) -> int:
                 validation_commands_override=args.validation_commands,
             )
         except ValueError as error:
-            print(str(error), file=sys.stderr)
-            return 2
+            return _fail(args, str(error))
 
         if args.json:
             print(json.dumps(payload, indent=2))
@@ -2168,8 +2246,7 @@ def main(argv: list[str] | None = None) -> int:
                 checkpoint_id=args.checkpoint_id,
             )
         except ValueError as error:
-            print(str(error), file=sys.stderr)
-            return 2
+            return _fail(args, str(error))
 
         payload = {
             "run_id": checkpoint.run_id,
@@ -2189,9 +2266,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "status":
         try:
             payload = orchestrator.status(run_id=args.run_id)
-        except ValueError as error:
-            print(str(error), file=sys.stderr)
-            return 2
+        except Exception as error:
+            fallback = _pid_file_status(cwd, args.run_id, f"ledger unavailable: {error}")
+            if fallback is not None:
+                return _print_payload(args, fallback)
+            if isinstance(error, ValueError):
+                return _fail(args, str(error))
+            raise
 
         if args.json:
             print(json.dumps(payload, indent=2))
@@ -2210,8 +2291,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             payload = orchestrator.findings(run_id=args.run_id)
         except ValueError as error:
-            print(str(error), file=sys.stderr)
-            return 2
+            return _fail(args, str(error))
 
         if args.json:
             print(json.dumps(payload, indent=2))
@@ -2226,8 +2306,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             payload = orchestrator.inspect(run_id=args.run_id, selector=args.target)
         except ValueError as error:
-            print(str(error), file=sys.stderr)
-            return 2
+            return _fail(args, str(error))
 
         if args.json:
             print(json.dumps(payload, indent=2))
@@ -2254,8 +2333,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             payload = orchestrator.report(run_id=args.run_id)
         except ValueError as error:
-            print(str(error), file=sys.stderr)
-            return 2
+            return _fail(args, str(error))
 
         if args.json:
             print(json.dumps(payload, indent=2))
@@ -2268,8 +2346,7 @@ def main(argv: list[str] | None = None) -> int:
             run_id = args.run_id or orchestrator.status()["run_id"]
             payload = retrieval_service.index_run(run_id=run_id)
         except ValueError as error:
-            print(str(error), file=sys.stderr)
-            return 2
+            return _fail(args, str(error))
 
         if args.json:
             print(json.dumps(payload, indent=2))
@@ -2287,8 +2364,7 @@ def main(argv: list[str] | None = None) -> int:
                 limit=args.limit,
             )
         except ValueError as error:
-            print(str(error), file=sys.stderr)
-            return 2
+            return _fail(args, str(error))
 
         if args.json:
             print(json.dumps(payload, indent=2))
@@ -2322,8 +2398,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.run_id:
             log_path = logs_dir / f"{args.run_id}.log"
             if not log_path.exists():
-                print(f"no log file found for run {args.run_id!r}", file=sys.stderr)
-                return 2
+                return _fail(args, f"no log file found for run {args.run_id!r}")
             lines = log_path.read_text(encoding="utf-8").splitlines()
             if args.tail is not None:
                 lines = lines[-args.tail:]
@@ -2346,8 +2421,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             payload = orchestrator.debrief(run_id=args.run_id)
         except ValueError as error:
-            print(str(error), file=sys.stderr)
-            return 2
+            return _fail(args, str(error))
 
         if args.json:
             print(json.dumps(payload, indent=2))
@@ -2382,8 +2456,7 @@ def main(argv: list[str] | None = None) -> int:
         config = load_engine_config(config_path)
         database_path = config.state_path(cwd)
         if not database_path.exists():
-            print("no grind state database found — run `grind init` first", file=sys.stderr)
-            return 2
+            return _fail(args, "no grind state database found — run `grind init` first")
         report = _survey_analytics(
             database_path=database_path,
             db_uri=config.state_db_uri(),
@@ -2401,8 +2474,7 @@ def main(argv: list[str] | None = None) -> int:
         config = load_engine_config(config_path)
         database_path = config.state_path(cwd)
         if not database_path.exists():
-            print("no grind state database found — run `grind init` first", file=sys.stderr)
-            return 2
+            return _fail(args, "no grind state database found — run `grind init` first")
         try:
             report_md = _export_task_report(
                 database_path=database_path,
@@ -2410,8 +2482,7 @@ def main(argv: list[str] | None = None) -> int:
                 run_id=getattr(args, "run_id", None),
             )
         except ValueError as err:
-            print(str(err), file=sys.stderr)
-            return 2
+            return _fail(args, str(err))
         output_path: Path | None = getattr(args, "output", None)
         if output_path:
             output_path.write_text(report_md, encoding="utf-8")
@@ -2426,21 +2497,18 @@ def main(argv: list[str] | None = None) -> int:
         config = load_engine_config(config_path)
         database_path = config.state_path(cwd)
         if not database_path.exists():
-            print("no grind state database found — run `grind init` first", file=sys.stderr)
-            return 2
+            return _fail(args, "no grind state database found — run `grind init` first")
         run_id_arg = getattr(args, "run_id", None)
         with open_state_store(database_path, db_uri=config.state_db_uri()) as store:
             if run_id_arg:
                 run = store.runs.get(run_id_arg)
                 if run is None:
-                    print(f"run not found: {run_id_arg}", file=sys.stderr)
-                    return 2
+                    return _fail(args, f"run not found: {run_id_arg}")
                 target_run_id = run_id_arg
             else:
                 recent = store.runs.list_recent(limit=1)
                 if not recent:
-                    print("no runs in ledger", file=sys.stderr)
-                    return 2
+                    return _fail(args, "no runs in ledger")
                 target_run_id = recent[0].run_id
             executions = store.task_executions.list_by_run(target_run_id)
 
@@ -2514,20 +2582,17 @@ def main(argv: list[str] | None = None) -> int:
 
         # Resolve run
         if not database_path.exists():
-            print("no grind state database found — run `grind init` first", file=sys.stderr)
-            return 2
+            return _fail(args, "no grind state database found — run `grind init` first")
 
         with open_state_store(database_path, db_uri=config.state_db_uri()) as store:
             if resolved_run_id:
                 run = store.runs.get(resolved_run_id)
                 if run is None:
-                    print(f"run not found: {resolved_run_id}", file=sys.stderr)
-                    return 2
+                    return _fail(args, f"run not found: {resolved_run_id}")
             else:
                 recent = store.runs.list_recent(limit=1)
                 if not recent:
-                    print("no runs in ledger", file=sys.stderr)
-                    return 2
+                    return _fail(args, "no runs in ledger")
                 run = recent[0]
 
         sessions = bridge.sessions_for_run(run=run)
@@ -2620,8 +2685,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             report = verifier.verify(request)
         except VerificationConfigError as error:
-            print(str(error), file=sys.stderr)
-            return 2
+            return _fail(args, str(error))
 
         if args.json:
             print(json.dumps(report.model_dump(mode="json"), indent=2))

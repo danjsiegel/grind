@@ -31,8 +31,11 @@ Resume a held run after an operator hold.
 
 3. For holds that are safe to resume directly:
    ```
-   grind resume <run_id> --json
+   grind resume <run_id> --background --json
    ```
-   While running, tell the user what stage is executing.
+   If `hold-reason` shows `worker_state == "stalled"` and `state` is `doing` or `validating`,
+   this same command recovers it. A worker that died in a later stage cannot be resumed:
+   `grind abort <run_id>` and start the run again.
 
-4. When resume returns: call `/grind:status` and show the outcome.
+4. Wait for the worker (see `/grind:run`, "Waiting for the worker"), then call
+   `/grind:status` and show the outcome.
