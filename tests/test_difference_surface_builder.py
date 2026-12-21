@@ -439,3 +439,42 @@ def test_checker_and_adjudicator_prompts_explain_test_proof(tmp_path: Path) -> N
         evidence_verification=EvidenceVerificationReport.model_construct(),
     )
     assert "a test that passes on the baseline proves nothing" in adjudicator
+
+
+def test_proof_works_when_cwd_is_relative(tmp_path: Path, monkeypatch) -> None:
+    """`grind run --cwd .` hands the engine a relative cwd. The repo's .venv python
+    must still be found for the baseline run, which starts in a temp dir."""
+    import os
+    import stat
+    import sys
+
+    from grind.engine.test_proof import TestProofOptions
+
+    _, baseline_path = _proof_workspace(tmp_path)
+    venv_python = tmp_path / ".venv" / "bin" / "python"
+    venv_python.parent.mkdir(parents=True)
+    venv_python.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n', encoding="utf-8")
+    venv_python.chmod(venv_python.stat().st_mode | stat.S_IXUSR)
+    monkeypatch.chdir(tmp_path)
+
+    run, task = _run_and_task(tmp_path)
+    with patch("grind.engine.difference_surface_builder._git_touched_files", return_value=[]):
+        result = build_difference_surface(
+            cwd=Path("."),
+            run=run,
+            task=task,
+            iteration=1,
+            observed_delta={"source_stage": "doing"},
+            validation_results=[
+                ValidationExecutionResult(command="uv run pytest tests -q", returncode=0, stdout="", stderr="")
+            ],
+            open_findings=[],
+            baseline_snapshot_path=Path(os.path.relpath(baseline_path, tmp_path)),
+            stop_on_failure=True,
+            test_proof=TestProofOptions(timeout_seconds=120),
+        )
+
+    proof = result.surface.validation_delta["proof"]
+    assert proof["status"] == "completed", proof
+    assert not [entry for entry in proof["tests"] if entry["fails_on_baseline"] == "error"], proof["tests"]
+    assert proof["proven_count"] == 2
