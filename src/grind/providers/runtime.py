@@ -42,6 +42,7 @@ def invoke_text_prompt(
     started = perf_counter()
     completed = subprocess.run(
         command,
+        stdin=subprocess.DEVNULL,
         cwd=str(cwd),
         capture_output=True,
         text=True,

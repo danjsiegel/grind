@@ -33,6 +33,7 @@ def run_validation_commands(
         try:
             completed = subprocess.run(
                 list(argv),
+                stdin=subprocess.DEVNULL,
                 cwd=str(cwd),
                 shell=False,
                 capture_output=True,

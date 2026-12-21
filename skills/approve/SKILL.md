@@ -35,12 +35,14 @@ If no `run_id` is given, use the most recent run.
    grind approve <run_id> --json
    ```
 
-4. Immediately resume:
+4. Immediately resume, in the background:
    ```
-   grind resume <run_id> --json
+   grind resume <run_id> --background --json
    ```
-   This kicks off the do stage. Stream progress to the user.
-   When it returns, call `/grind:status` to show where the run landed.
+   This starts the implement stage in a detached worker and returns at once.
+
+5. Wait for the worker (see `/grind:run`, "Waiting for the worker"), then call `/grind:status`
+   to show where the run landed.
 
 ## Notes
 

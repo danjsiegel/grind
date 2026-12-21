@@ -5,6 +5,8 @@ from decimal import Decimal
 from pathlib import Path
 import time
 
+import pytest
+
 from grind.engine.leases import LeaseConflictError, acquire_lease, expire_stale_leases, heartbeat_worker, release_lease
 from grind.engine.orchestrator import DoStageResponsePayload, MinimalOrchestrator
 from grind.models import HoldType, OperatorStatus, Run, RunLease, RunState, Stage, StageStatus, TaskSourceKind, Worker
@@ -102,18 +104,21 @@ def test_lease_conflict_hold(tmp_path: Path, monkeypatch) -> None:
     with open_state_store(database_path) as store:
         acquire_lease(store.connection, run_outcome.run_id, worker_a.worker_id)
 
-    worker_b = MinimalOrchestrator(cwd=tmp_path)
-    resume_outcome = worker_b.resume(run_id=run_outcome.run_id)
+    with open_state_store(database_path) as store:
+        before = store.runs.get(run_outcome.run_id)
 
-    assert resume_outcome.final_state == RunState.AWAITING_OPERATOR
+    worker_b = MinimalOrchestrator(cwd=tmp_path)
+    with pytest.raises(ValueError, match="being driven by another live worker"):
+        worker_b.resume(run_id=run_outcome.run_id)
+
+    # The live worker's run is untouched: no hold written over it.
     with open_state_store(database_path) as store:
         run = store.runs.get(run_outcome.run_id)
-
-    assert run is not None
-    assert run.operator_status == OperatorStatus.HOLD
-    assert run.current_hold_type == HoldType.LEASE_CONFLICT
-    assert worker_a.worker_id in (run.current_hold_reason or "")
-    assert run.current_hold_context == {"worker_id": worker_b.worker_id}
+    assert run is not None and before is not None
+    assert run.operator_status == before.operator_status
+    assert run.current_hold_type == before.current_hold_type
+    assert run.current_hold_context == before.current_hold_context
+    assert run.current_worker_id == worker_a.worker_id
 
 
 def test_expire_stale_leases_requires_missed_heartbeat(tmp_path: Path) -> None:
@@ -350,3 +355,56 @@ def test_resume_recovers_interrupted_doing_without_active_lease(tmp_path: Path, 
     assert stages[0].status == StageStatus.FAILED
     assert recovered_run is not None
     assert recovered_run.state == RunState.AWAITING_VALIDATION
+
+def test_status_reports_whether_a_live_worker_is_driving_the_run(tmp_path: Path) -> None:
+    init_engine_workspace(tmp_path)
+    database_path = tmp_path / ".grind" / "state" / "grind.duckdb"
+    orchestrator = MinimalOrchestrator(cwd=tmp_path)
+
+    with open_state_store(database_path) as store:
+        _create_run(store, tmp_path, run_id="run_live")
+        store.connection.execute("UPDATE runs SET state = 'doing' WHERE run_id = 'run_live'")
+        store.workers.register(Worker(worker_id="worker_live", hostname="h", pid=4321))
+        acquire_lease(store.connection, "run_live", "worker_live")
+
+    live = orchestrator.status(run_id="run_live")
+    assert live["worker_state"] == "running"
+    assert live["worker_alive"] is True
+    assert live["worker_pid"] == 4321
+    assert live["last_heartbeat_at"]
+    assert orchestrator.hold_reason(run_id="run_live")["worker_state"] == "running"
+
+    # The worker stops heartbeating (crashed) while the run is mid-stage: stalled.
+    with open_state_store(database_path) as store:
+        store.workers.heartbeat("worker_live", last_seen_at=store.workers.get("worker_live").last_seen_at - timedelta(minutes=5))
+    stalled = orchestrator.status(run_id="run_live")
+    assert stalled["worker_state"] == "stalled"
+    assert stalled["worker_alive"] is False
+
+    # Held for the operator: nothing should be running.
+    with open_state_store(database_path) as store:
+        store.connection.execute("UPDATE runs SET state = 'awaiting_operator' WHERE run_id = 'run_live'")
+    assert orchestrator.status(run_id="run_live")["worker_state"] == "idle"
+
+
+def test_status_sees_a_dead_same_host_worker_before_its_heartbeat_goes_stale(tmp_path: Path) -> None:
+    import socket
+    import subprocess
+    import sys
+
+    init_engine_workspace(tmp_path)
+    database_path = tmp_path / ".grind" / "state" / "grind.duckdb"
+    orchestrator = MinimalOrchestrator(cwd=tmp_path)
+    dead = subprocess.Popen([sys.executable, "-c", "pass"], stdin=subprocess.DEVNULL)
+    dead.wait()
+
+    with open_state_store(database_path) as store:
+        _create_run(store, tmp_path, run_id="run_killed")
+        store.connection.execute("UPDATE runs SET state = 'doing' WHERE run_id = 'run_killed'")
+        # Heartbeat is fresh, but the process is gone (killed a moment ago).
+        store.workers.register(Worker(worker_id="worker_killed", hostname=socket.gethostname(), pid=dead.pid))
+        acquire_lease(store.connection, "run_killed", "worker_killed")
+
+    status = orchestrator.status(run_id="run_killed")
+    assert status["worker_state"] == "stalled"
+    assert status["worker_alive"] is False

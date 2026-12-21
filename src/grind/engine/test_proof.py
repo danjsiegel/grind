@@ -360,6 +360,7 @@ def _run_pytest(
     try:
         completed = subprocess.run(
             command,
+            stdin=subprocess.DEVNULL,
             cwd=str(root),
             env=env,
             capture_output=True,

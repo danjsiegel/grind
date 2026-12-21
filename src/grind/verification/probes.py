@@ -370,6 +370,7 @@ def run_command(
     try:
         completed = subprocess.run(
             command,
+            stdin=subprocess.DEVNULL,
             cwd=cwd,
             capture_output=True,
             text=True,

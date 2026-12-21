@@ -97,6 +97,22 @@ class RiskyValidationCommandError(RuntimeError):
         self.reason = reason
 
 
+# A worker that has not heartbeated for this long is treated as dead.
+WORKER_STALE_AFTER_SECONDS = 30
+# States in which no worker should be running: held for the operator, or finished.
+_IDLE_RUN_STATES = frozenset({RunState.AWAITING_OPERATOR, RunState.COMPLETED, RunState.FAILED, RunState.ABORTED})
+
+
+def _pid_exists(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -492,7 +508,7 @@ class MinimalOrchestrator:
         if existing is not None and existing.worker_id != self.worker_id:
             worker = store.workers.get(existing.worker_id)
             from datetime import timedelta
-            cutoff = _utc_now() - timedelta(seconds=30)
+            cutoff = _utc_now() - timedelta(seconds=WORKER_STALE_AFTER_SECONDS)
             if worker is None or worker.last_seen_at < cutoff:
                 store.run_leases.expire(existing.lease_id)
         lease = acquire_lease(store.connection, run_id, self.worker_id)
@@ -809,7 +825,7 @@ class MinimalOrchestrator:
                     worker = store.workers.get(active_lease.worker_id)
                     if worker is not None:
                         from datetime import timedelta
-                        cutoff = _utc_now() - timedelta(seconds=30)
+                        cutoff = _utc_now() - timedelta(seconds=WORKER_STALE_AFTER_SECONDS)
                         lease_is_live = worker.last_seen_at >= cutoff
                 if not lease_is_live:
                     self._recover_interrupted_doing_run(store=store, run=run)
@@ -1400,18 +1416,14 @@ class MinimalOrchestrator:
                         check_act_cycles += 1
                         iteration += 1
             except LeaseConflictError as error:
-                store.runs.set_operator_status(run_id, operator_status=OperatorStatus.HOLD.value)
-                store.runs.set_hold_context(
-                    run_id,
-                    current_hold_type=HoldType.LEASE_CONFLICT.value,
-                    current_hold_reason=str(error),
-                    current_hold_context={"worker_id": self.worker_id},
-                )
-                return make_resume_outcome(
-                    validation_stage_id="",
-                    final_state=RunState.AWAITING_OPERATOR,
-                    operator_status=OperatorStatus.HOLD,
-                )
+                # Stale leases from dead workers were expired before acquiring, so
+                # this run is being driven by a live worker right now. Refuse and
+                # leave it alone: writing a hold here would overwrite that worker's
+                # state, and a retried command (or a second client) would corrupt it.
+                raise ValueError(
+                    f"run {run_id} is being driven by another live worker; it was not changed "
+                    f"({error}). Check `grind status --run-id {run_id}`."
+                ) from error
 
         raise RuntimeError(f"resume terminated unexpectedly for run {run_id}")
 
@@ -1426,6 +1438,37 @@ class MinimalOrchestrator:
             if checkpoint is None:
                 raise ValueError(f"checkpoint not found after restore: {restored_checkpoint_id}")
             return checkpoint
+
+    @staticmethod
+    def _worker_liveness(store: object, run: Run) -> dict[str, object]:
+        """Is a live worker driving this run right now?
+
+        worker_state is "running" (a live worker holds the lease), "idle" (held or
+        finished: nothing should be running), or "stalled" (the run is mid-stage
+        but no live worker holds it: the worker crashed or was killed).
+        """
+        from datetime import timedelta
+
+        lease = store.run_leases.get_active_by_run(run.run_id)
+        worker = store.workers.get(lease.worker_id) if lease is not None else None
+        last_seen = worker.last_seen_at if worker is not None else None
+        alive = last_seen is not None and last_seen >= _utc_now() - timedelta(seconds=WORKER_STALE_AFTER_SECONDS)
+        if alive and worker is not None and worker.hostname == socket.gethostname() and not _pid_exists(worker.pid):
+            # Same machine and the process is gone: it died since its last heartbeat.
+            alive = False
+        if alive:
+            worker_state = "running"
+        elif run.state in _IDLE_RUN_STATES:
+            worker_state = "idle"
+        else:
+            worker_state = "stalled"
+        return {
+            "worker_alive": alive,
+            "worker_state": worker_state,
+            "worker_id": worker.worker_id if worker is not None else None,
+            "worker_pid": worker.pid if worker is not None else None,
+            "last_heartbeat_at": last_seen.isoformat() if last_seen is not None else None,
+        }
 
     def status(self, *, run_id: str | None = None) -> dict[str, object]:
         with self._open_store() as store:
@@ -1467,6 +1510,7 @@ class MinimalOrchestrator:
                 "run_worktree_path": run.run_worktree_path,
                 "run_branch": run.run_branch,
                 "run_head_sha": run.run_head_sha,
+                **self._worker_liveness(store, run),
             }
 
     def report(self, *, run_id: str | None = None) -> dict[str, object]:
@@ -1941,6 +1985,7 @@ class MinimalOrchestrator:
                 "hold_type": run.current_hold_type.value if run.current_hold_type else None,
                 "hold_reason": self._current_hold_reason(store, run.run_id),
                 "hold_context": run.current_hold_context,
+                **self._worker_liveness(store, run),
             }
 
     def patch_policy(

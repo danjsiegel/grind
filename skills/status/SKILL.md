@@ -30,6 +30,13 @@ Show the current state of the most recent grind run (or a specific run).
    - `validating` → "Running validation commands..."
    - `checking` → "Running checker..."
 
+   **Worker** `<worker_state>`:
+   - `running` → "A worker is on it" (with `last_heartbeat_at`)
+   - `idle` → nothing is running (held or finished)
+   - `stalled` → "The worker died mid-stage" — show `log_tail` if present and offer
+     `grind resume <run_id> --background --json` (recovers a worker that died in `doing` or `validating`; one that died later must be aborted with `grind abort <run_id>` and the run started again)
+   If `source == "pid_file"`, the ledger was busy; only liveness is known right now.
+
    If `hold_type` is present: show the hold type label and `hold_reason`.
    If `hold_type == "plan_review"`: say "Use `/grind:approve` to proceed or `/grind:reject` to replan."
    If `open_finding_count > 0`: say "Open findings: <N> — use `/grind:findings` to review."
